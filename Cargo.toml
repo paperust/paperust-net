@@ -1,0 +1,17 @@
+[package]
+name = "paperust-net"
+description = "The file web server of the reader: routes over a storage trait, name and path checks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+paperust-formats.workspace = true
+paperust-text.workspace = true
+
+[build-dependencies]
+miniz_oxide = "0.9"
+
+[lints]
+workspace = true
