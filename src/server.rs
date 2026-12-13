@@ -264,6 +264,7 @@ pub struct Server<H: Host> {
     upload: Upload,
     deleted: Vec<String>,
     allowed_origins: Option<Vec<String>>,
+    allowed_hosts: Option<Vec<String>>,
 }
 
 /// The last component of a web path.
@@ -359,7 +360,14 @@ impl BodyStream for Download {
 impl<H: Host> Server<H> {
     /// A server of the card mounted at `card`.
     pub fn new(card: impl Into<PathBuf>, host: H) -> Self {
-        Self { card: card.into(), host, upload: Upload::default(), deleted: Vec::new(), allowed_origins: None }
+        Self {
+            card: card.into(),
+            host,
+            upload: Upload::default(),
+            deleted: Vec::new(),
+            allowed_origins: None,
+            allowed_hosts: None,
+        }
     }
 
     /// Refuses requests a browser sends from pages of other origins (an `Origin` header not in
@@ -369,9 +377,18 @@ impl<H: Host> Server<H> {
         self.allowed_origins = Some(origins);
     }
 
+    /// Refuses requests whose `Host` header is not one of `hosts`: a page that rebinds its own
+    /// name to 127.0.0.1 still sends that name. Requests without `Host` are answered.
+    pub fn restrict_hosts(&mut self, hosts: Vec<String>) {
+        self.allowed_hosts = Some(hosts);
+    }
+
     fn host_allowed(&self, request: &Request) -> bool {
-        let (Some(origins), Some(origin)) = (&self.allowed_origins, request.origin.as_deref()) else { return true };
-        origins.iter().any(|allowed| allowed.as_bytes().eq_ignore_ascii_case(origin))
+        let listed = |list: &Option<Vec<String>>, value: Option<&[u8]>| match (list, value) {
+            (Some(list), Some(value)) => list.iter().any(|allowed| allowed.as_bytes().eq_ignore_ascii_case(value)),
+            _ => true,
+        };
+        listed(&self.allowed_origins, request.origin.as_deref()) && listed(&self.allowed_hosts, request.host.as_deref())
     }
 
     /// Paths deleted through the server since the last call, for the recent list
@@ -380,9 +397,16 @@ impl<H: Host> Server<H> {
         std::mem::take(&mut self.deleted)
     }
 
-    /// The file of a checked web path.
+    /// The file of a checked web path. A second guard behind the checks of `names`: a path
+    /// with anything but plain names in it (`..`, a root, a drive) maps to a path with a NUL
+    /// byte, on which every `std::fs` call fails.
     fn local(&self, web_path: &str) -> PathBuf {
-        self.card.join(web_path.trim_start_matches('/'))
+        let relative = Path::new(web_path.trim_start_matches('/'));
+        if relative.components().all(|component| matches!(component, std::path::Component::Normal(_))) {
+            self.card.join(relative)
+        } else {
+            self.card.join("\0")
+        }
     }
 
     fn data_dir(&self) -> PathBuf {

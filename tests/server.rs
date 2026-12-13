@@ -449,3 +449,14 @@ fn review_cases() {
     let own = request(&mut server, b"POST /mkdir?name=Own HTTP/1.1\r\nOrigin: http://127.0.0.1:80\r\n\r\n");
     assert_eq!(own.status(), Some(200));
 }
+
+#[test]
+fn rebound_names_are_refused() {
+    let root = card("rebind");
+    let mut server = Server::new(&root, Device);
+    server.restrict_hosts(vec!["127.0.0.1:80".into()]);
+    let rebound = request(&mut server, b"POST /mkdir?name=Evil HTTP/1.1\r\nHost: evil.example:80\r\n\r\n");
+    assert_eq!(rebound.status(), Some(403));
+    assert!(!root.join("Evil").exists());
+    assert_eq!(request(&mut server, b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n").status(), Some(200));
+}

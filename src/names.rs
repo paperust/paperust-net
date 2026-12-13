@@ -88,7 +88,8 @@ pub fn prepare_file_name(name: &[u8]) -> Result<String, FileNameError> {
     String::from_utf8(normalized).map_err(|_| FileNameError::InvalidUtf8)
 }
 
-/// `isSafeWebPath`, also refusing empty components.
+/// `isSafeWebPath`, also refusing empty components and `:` (no FAT name has one; on
+/// Windows it would name a drive).
 pub fn is_safe_web_path(path: &[u8]) -> bool {
     if path.is_empty() || path.len() > MAX_FILE_PATH_BYTES || path[0] != b'/' {
         return false;
@@ -99,7 +100,9 @@ pub fn is_safe_web_path(path: &[u8]) -> bool {
     // Empty components (`/a//b`, `/a//`) are refused too: a trailing one would hide the name
     // the hidden-name checks look at, and `//` would stand for the card itself.
     path[1..].split(|byte| *byte == b'/').all(|component| {
-        !component.is_empty() && component[0] != b'.' && component.iter().all(|byte| *byte >= 0x20 && *byte != b'\\')
+        !component.is_empty()
+            && component[0] != b'.'
+            && component.iter().all(|byte| *byte >= 0x20 && *byte != b'\\' && *byte != b':')
     })
 }
 

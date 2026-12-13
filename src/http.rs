@@ -69,11 +69,12 @@ pub struct Request {
     pub args: Vec<(Vec<u8>, Vec<u8>)>,
     pub if_none_match: Option<Vec<u8>>,
     pub origin: Option<Vec<u8>>,
+    pub host: Option<Vec<u8>>,
 }
 
 impl Request {
     pub fn new(method: Method, path: &str) -> Self {
-        Self { method, path: path.to_string(), args: Vec::new(), if_none_match: None, origin: None }
+        Self { method, path: path.to_string(), args: Vec::new(), if_none_match: None, origin: None, host: None }
     }
 
     /// `arg(name)`: the first argument of that name.
@@ -406,6 +407,7 @@ fn read_request<C: Connection, H: Handler>(input: &mut Input<'_, C>, handler: &m
         args: parse_arguments(query),
         if_none_match: None,
         origin: None,
+        host: None,
     };
     let mut url_encoded = false;
     let mut boundary = None;
@@ -439,6 +441,8 @@ fn read_request<C: Connection, H: Handler>(input: &mut Input<'_, C>, handler: &m
             request.if_none_match = Some(value.to_vec());
         } else if let Some(value) = header_value(&line, "Origin") {
             request.origin = Some(value.to_vec());
+        } else if let Some(value) = header_value(&line, "Host") {
+            request.host = Some(value.to_vec());
         }
     }
     if method == Method::Post {

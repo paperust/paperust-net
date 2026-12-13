@@ -53,6 +53,7 @@ fn paths_follow_cpp() {
         (b"/Books\\Novel.epub", false),
         (b"/Books/\x01Novel.epub", false),
         (b"//", false),
+        (b"/C:/Windows", false),
         (b"/Books//Novel.epub", false),
         (b"/sleep/", false),
     ] {
