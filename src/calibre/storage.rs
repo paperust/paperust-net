@@ -28,6 +28,16 @@ pub trait Storage {
     fn unlink(&mut self, path: &[u8]) -> io::Result<()>;
     /// `calibre_storage_exists`.
     fn exists(&mut self, path: &[u8]) -> bool;
+    /// Ends the book at `path` after its data: `complete` when all of it arrived. The default
+    /// is what C does: close, and remove the partial file (unchecked, as in C). A storage
+    /// that writes elsewhere first puts the book in place here; an error fails the book.
+    fn finish(&mut self, file: Self::File, path: &[u8], complete: bool) -> io::Result<()> {
+        self.close(file);
+        if !complete {
+            let _ = self.unlink(path);
+        }
+        Ok(())
+    }
 }
 
 /// The text after the last dot of `path`, without the dot.

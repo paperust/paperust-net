@@ -95,6 +95,9 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 
 /// `calibre_callbacks_t`. Every method has the behaviour of an unset C callback.
 pub trait Events {
+    /// A book is about to arrive: Calibre was told `willAccept`. No C counterpart; it lets the
+    /// screen name the book while its bytes come in.
+    fn on_start(&mut self, _meta: &BookMeta) {}
     /// `on_progress`: bytes of the book received so far; false cancels the transfer.
     fn on_progress(&mut self, _current: u64, _total: u64) -> bool {
         true
@@ -569,7 +572,8 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
 
     /// `calibre_handle_send_book`: checks the request, replies `willAccept`, then streams
     /// the book into storage. There is no reply after the data: Calibre reads none, and one
-    /// would desync the next exchange. A failed transfer removes the partial file.
+    /// would desync the next exchange. A failed transfer removes the partial file
+    /// ([`Storage::finish`]).
     fn handle_send_book(&mut self, payload: &[u8]) -> Result<(), Error> {
         let meta = parse_book_metadata(payload);
         if meta.lpath.is_empty() {
@@ -598,15 +602,13 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
             self.storage.close(file);
             return Err(e);
         }
+        self.events.on_start(&meta);
 
         let result = self.receive_book_data(&mut file, meta.size);
-        self.storage.close(file);
-        match result {
-            Ok(()) => self.events.on_book(&meta, &full_path),
-            // The C result of the removal is not checked either.
-            Err(_) => {
-                let _ = self.storage.unlink(&full_path);
-            }
+        let finished = self.storage.finish(file, &full_path, result.is_ok());
+        let result = result.and_then(|()| finished.map_err(|_| self.fail(Error::WriteFile, "Failed to save file")));
+        if result.is_ok() {
+            self.events.on_book(&meta, &full_path);
         }
         result
     }
