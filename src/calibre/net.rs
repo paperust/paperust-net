@@ -10,18 +10,16 @@
 //!
 //! Everything from the network is hostile: the core bounds the messages and checks the
 //! book paths; [`Card`] writes only below the books folder, to paths that pass
-//! [`is_safe_web_path`] (no `..`, no hidden or empty components, no backslash, colon or
+//! [`crate::names::is_safe_web_path`] (no `..`, no hidden or empty components, no backslash, colon or
 //! control byte). The password never leaves [`Options`] but as the handshake's hash, and
 //! [`Options`] does not show it in `Debug`.
 
-use std::fs::File;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -30,8 +28,8 @@ use super::discovery::{BROADCAST_INTERVAL_MS, BROADCAST_PORTS, Discovery, Discov
 use super::session::{Events, Session, Transport};
 use super::storage::Storage;
 use super::{Error, MAX_PATH_LEN};
-use crate::names::is_safe_web_path;
-use crate::server::{DATA_DIR, image_cache_path};
+pub use crate::card::{Card, Incoming};
+use crate::worker::{self, Updates, Worker};
 
 /// The longest a stopped session runs on: every wait is cut into slices this long.
 pub const STOP_CHECK: Duration = Duration::from_millis(100);
@@ -158,80 +156,6 @@ fn books_dir(folder: &str) -> String {
     if folder.is_empty() { String::new() } else { format!("/{folder}") }
 }
 
-/// The card under its mount point: paths are absolute from the card's root, UTF-8 and
-/// [`is_safe_web_path`]; anything else is refused with [`io::ErrorKind::InvalidInput`].
-#[derive(Debug, Clone)]
-pub struct Card {
-    root: PathBuf,
-}
-
-impl Card {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
-    }
-
-    /// The file of the card path `path`.
-    pub fn resolve(&self, path: &[u8]) -> io::Result<PathBuf> {
-        let refused = || io::Error::from(io::ErrorKind::InvalidInput);
-        let text = std::str::from_utf8(path).map_err(|_| refused())?;
-        if text.len() <= 1 || !is_safe_web_path(path) {
-            return Err(refused());
-        }
-        Ok(self.root.join(text.trim_start_matches('/')))
-    }
-
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-}
-
-/// Temporary files get distinct names within the process.
-static NEXT_TEMPORARY: AtomicU32 = AtomicU32::new(0);
-
-/// A book being received: the temporary file and where it goes when complete.
-pub struct Incoming {
-    file: File,
-    temporary: PathBuf,
-    target: PathBuf,
-    /// The card path of the target, for the image cache beside it.
-    path: String,
-}
-
-impl Card {
-    /// A new temporary file in the reader's data folder (`UploadState::begin`).
-    fn temporary(&self) -> io::Result<(File, PathBuf)> {
-        let data_dir = self.root.join(DATA_DIR);
-        std::fs::create_dir_all(&data_dir)?;
-        for _ in 0..16 {
-            let id = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
-            let temporary = data_dir.join(format!(".calibre-{id:08x}.tmp"));
-            match File::options().write(true).create_new(true).open(&temporary) {
-                Ok(file) => return Ok((file, temporary)),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(io::ErrorKind::AlreadyExists.into())
-    }
-
-    /// Puts a complete book in place (`UploadState::finish`): an earlier copy is kept aside
-    /// until the new one is renamed in (FAT does not rename over a file), and put back if
-    /// that fails.
-    fn put_in_place(&self, temporary: &Path, target: &Path) -> io::Result<()> {
-        if !target.exists() {
-            return std::fs::rename(temporary, target);
-        }
-        let backup = temporary.with_extension("bak");
-        std::fs::rename(target, &backup)?;
-        if let Err(error) = std::fs::rename(temporary, target) {
-            let _ = std::fs::rename(&backup, target);
-            return Err(error);
-        }
-        let _ = std::fs::remove_file(&backup);
-        Ok(())
-    }
-}
-
 impl Storage for Card {
     type File = Incoming;
 
@@ -244,25 +168,17 @@ impl Storage for Card {
 
     /// The book goes to a temporary file; the target is untouched until [`Storage::finish`].
     fn open_write(&mut self, path: &[u8]) -> io::Result<Incoming> {
-        let target = self.resolve(path)?;
-        if target.exists() && !target.is_file() {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let (file, temporary) = self.temporary()?;
-        // `resolve` accepted only UTF-8.
-        let path = String::from_utf8_lossy(path).into_owned();
-        Ok(Incoming { file, temporary, target, path })
+        self.incoming(path, "calibre")
     }
 
     fn write(&mut self, incoming: &mut Incoming, data: &[u8]) -> io::Result<usize> {
-        incoming.file.write_all(data)?;
+        incoming.write_all(data)?;
         Ok(data.len())
     }
 
     /// Closes without a complete book: the temporary file goes, the target stays as it was.
     fn close(&mut self, incoming: Incoming) {
-        drop(incoming.file);
-        let _ = std::fs::remove_file(&incoming.temporary);
+        drop(incoming);
     }
 
     fn unlink(&mut self, path: &[u8]) -> io::Result<()> {
@@ -276,29 +192,10 @@ impl Storage for Card {
         self.resolve(path).is_ok_and(|file| file.is_file())
     }
 
-    /// A complete book is written out (a failed sync fails it) and renamed over its place;
-    /// otherwise, or on any failure, only the temporary file is removed.
+    /// A complete book is renamed over its place ([`Incoming::commit`]; a failed sync fails
+    /// it); otherwise, or on any failure, only the temporary file is removed.
     fn finish(&mut self, incoming: Incoming, _path: &[u8], complete: bool) -> io::Result<()> {
-        if !complete {
-            self.close(incoming);
-            return Ok(());
-        }
-        if let Err(error) = incoming.file.sync_all() {
-            self.close(incoming);
-            return Err(error);
-        }
-        let Incoming { file, temporary, target, path } = incoming;
-        drop(file);
-        if let Err(error) = self.put_in_place(&temporary, &target) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error);
-        }
-        // A picture made of an earlier copy is stale, as after an upload over the web. The
-        // cache is hidden, so it is no path `resolve` takes; it only differs from the checked
-        // path in its last part.
-        let cache = image_cache_path(&path);
-        let _ = std::fs::remove_file(self.root.join(cache.trim_start_matches('/')));
-        Ok(())
+        if complete { incoming.commit() } else { Ok(()) }
     }
 }
 
@@ -387,18 +284,36 @@ impl Transport for Wire {
         self.sliced(READ_WAIT, |stream| stream.read(buf))?.ok_or_else(|| io::ErrorKind::TimedOut.into())
     }
 
-    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        if self.stop.load(Ordering::Relaxed) {
-            return Err(Self::stopped());
+    /// Writes in waits of [`STOP_CHECK`], [`WRITE_WAIT`] in all; a stop ends it at once.
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<()> {
+        let deadline = Instant::now() + WRITE_WAIT;
+        while !buf.is_empty() {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(Self::stopped());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.stream.set_write_timeout(Some(left.min(STOP_CHECK)))?;
+            match self.stream.write(buf) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => buf = buf.get(n..).unwrap_or_default(),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => return Err(error),
+            }
         }
-        self.stream.set_write_timeout(Some(WRITE_WAIT))?;
-        self.stream.write_all(buf)
+        Ok(())
     }
 }
 
 /// The session's callbacks: updates to the main loop, deletions on the card.
 struct Reporter {
-    updates: Sender<Update>,
+    updates: Updates<Update>,
     stop: Arc<AtomicBool>,
     card: Card,
     books_dir: String,
@@ -407,10 +322,12 @@ struct Reporter {
 }
 
 impl Reporter {
-    /// Sends an update; a main loop that went away stops the session.
+    /// Sends an update; progress is dropped while the queue is full, the rest waits. A main
+    /// loop that went away stops the session.
     fn send(&self, update: Update) {
-        if self.updates.send(update).is_err() {
-            self.stop.store(true, Ordering::Relaxed);
+        match update {
+            Update::Receiving { .. } => self.updates.offer(update),
+            update => self.updates.send(update),
         }
     }
 }
@@ -462,17 +379,9 @@ impl Events for Reporter {
     }
 }
 
-/// A source of random words for the device uuid, from the standard library's seeded hasher.
-fn random_word() -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    // Each `RandomState` has fresh keys; the low half of the empty hash is random enough for
-    // a uuid that only tells devices apart.
-    std::collections::hash_map::RandomState::new().build_hasher().finish() as u32
-}
-
 /// The device as the firmware of C++ describes it, with the reader's formats.
 fn device_config() -> DeviceConfig {
-    let mut config = DeviceConfig::new(random_word);
+    let mut config = DeviceConfig::new(crate::random_word);
     config.set_device_name(DEVICE_NAME.as_bytes());
     config.set_manufacturer(DEVICE_NAME.as_bytes());
     for extension in EXTENSIONS {
@@ -510,7 +419,7 @@ fn discover(options: &Options, stop: &AtomicBool) -> Result<SocketAddrV4, Option
 
 /// A whole session: discovery, connection, messages until Calibre closes, it fails or the
 /// stop flag is set. `None` when stopped.
-fn run(options: Options, stop: Arc<AtomicBool>, updates: Sender<Update>) -> Option<End> {
+fn run(options: Options, stop: Arc<AtomicBool>, updates: Updates<Update>) -> Option<End> {
     let found = match discover(&options, &stop) {
         Ok(found) => found,
         Err(end) => return end,
@@ -579,13 +488,15 @@ pub struct Link {
 impl Link {
     /// Starts a session; an error if the thread could not start.
     pub fn start(options: Options) -> io::Result<Self> {
-        let (sender, updates) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let (sender, updates) = worker::queue(&stop);
         let flag = Arc::clone(&stop);
+        let worker = Worker::enter();
         let thread = std::thread::Builder::new().name("calibre".into()).stack_size(STACK_SIZE).spawn(move || {
+            let _worker = worker;
             let reported = sender.clone();
             if let Some(end) = run(options, flag, sender) {
-                let _ = reported.send(Update::Ended(end));
+                reported.send(Update::Ended(end));
             }
         })?;
         Ok(Self { updates, stop, thread: Some(thread), ended: false })
@@ -615,24 +526,17 @@ impl Link {
     /// to the card that was not polled yet: books received and deleted. The rest of the news
     /// is about a session that is over.
     pub fn finish(mut self) -> Vec<Update> {
-        self.halt();
-        std::iter::from_fn(|| self.updates.try_recv().ok())
+        self.halt()
+            .into_iter()
             .filter(|update| matches!(update, Update::Received { .. } | Update::Deleted { .. }))
             .collect()
     }
 
-    /// Sets the stop flag and waits for the thread, at most [`JOIN_WAIT`]; a thread still
-    /// held then (by a connection attempt or the card) is left to end on its own.
-    fn halt(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let Some(thread) = self.thread.take() else { return };
-        let deadline = Instant::now() + JOIN_WAIT;
-        while !thread.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        if thread.is_finished() {
-            let _ = thread.join();
-        }
+    /// Sets the stop flag and waits for the thread, at most [`JOIN_WAIT`], taking what it
+    /// queued meanwhile; a thread still held then (by a connection attempt or the card) is
+    /// left to end on its own ([`crate::workers_running`]).
+    fn halt(&mut self) -> Vec<Update> {
+        worker::stop_and_drain(&self.stop, self.thread.take(), &self.updates, JOIN_WAIT)
     }
 }
 
@@ -714,28 +618,6 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn card_paths_stay_on_the_card() {
-        let card = Card::new("/sd");
-        assert_eq!(card.resolve(b"/books/A/B.epub").unwrap(), PathBuf::from("/sd/books/A/B.epub"));
-        assert_eq!(card.resolve(b"/B.epub").unwrap(), PathBuf::from("/sd/B.epub"));
-        for hostile in [
-            b"".as_slice(),
-            b"/",
-            b"books/x.epub",
-            b"/books/../x.epub",
-            b"/books/./x.epub",
-            b"/books//x.epub",
-            b"/.config/paperust/settings.txt",
-            b"/books/a\\b.epub",
-            b"/C:/x.epub",
-            b"/books/\x01.epub",
-            b"/books/\xff.epub",
-        ] {
-            assert!(card.resolve(hostile).is_err(), "{:?}", String::from_utf8_lossy(hostile));
-        }
-    }
 
     #[test]
     fn the_books_folder_is_joined_as_the_core_joins_it() {

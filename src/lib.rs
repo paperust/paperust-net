@@ -5,9 +5,21 @@
 //! wireless device client.
 
 pub mod calibre;
+pub mod card;
 pub mod http;
 pub mod ipp;
 pub mod localsend;
 pub mod names;
 mod page;
 pub mod server;
+mod worker;
+
+/// A random word, from the standard library's seeded hasher: each `RandomState` has fresh
+/// keys (from the system's random source, on the device too), so the low half of the empty
+/// hash differs from call to call. Enough for ids and tokens that only tell sessions apart.
+pub(crate) fn random_word() -> u32 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish() as u32
+}
+
+pub use worker::workers_running;
