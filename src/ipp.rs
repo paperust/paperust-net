@@ -10,6 +10,7 @@
 //! `cap - 1` bytes long. The C++ `IppLog` debug lines have no counterpart.
 
 pub mod http;
+pub mod net;
 pub mod parser;
 pub mod proto;
 pub mod raster;

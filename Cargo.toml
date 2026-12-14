@@ -10,6 +10,9 @@ rust-version.workspace = true
 paperust-formats.workspace = true
 paperust-text.workspace = true
 
+[dev-dependencies]
+paperust-image.workspace = true
+
 [build-dependencies]
 miniz_oxide = "0.9"
 

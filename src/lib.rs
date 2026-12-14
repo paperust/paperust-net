@@ -9,6 +9,7 @@ pub mod card;
 pub mod http;
 pub mod ipp;
 pub mod localsend;
+pub mod mdns;
 pub mod names;
 mod page;
 pub mod server;

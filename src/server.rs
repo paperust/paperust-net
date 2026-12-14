@@ -191,6 +191,11 @@ impl Upload {
         drop(file);
         let Some(temporary) = self.temporary.clone() else { return };
         let had_file = self.destination.exists();
+        // Where the backup goes back, for `card::sweep` after a power loss. A note that cannot
+        // be written (a nearly full card) does not fail the upload: it goes on as before notes.
+        if had_file && !self.note_backup() {
+            crate::card::forget_place(&self.backup);
+        }
         if had_file && fs::rename(&self.destination, &self.backup).is_err() {
             self.error = "Failed to preserve original file".into();
             if !self.destination.exists() && self.backup.exists() {
@@ -200,6 +205,10 @@ impl Upload {
                     format!("Original file retained at {}", self.backup_name())
                 };
             }
+            // A backup left in the data folder keeps its note.
+            if !self.backup.exists() {
+                crate::card::forget_place(&self.backup);
+            }
             self.abort();
             return;
         }
@@ -207,6 +216,8 @@ impl Upload {
             self.error = "Failed to replace file".into();
             if had_file && fs::rename(&self.backup, &self.destination).is_err() && self.backup.exists() {
                 self.error = format!("Original file retained at {}", self.backup_name());
+            } else {
+                crate::card::forget_place(&self.backup);
             }
             self.abort();
             return;
@@ -214,8 +225,15 @@ impl Upload {
         self.temporary = None;
         if had_file {
             let _ = fs::remove_file(&self.backup);
+            crate::card::forget_place(&self.backup);
         }
         self.success = true;
+    }
+
+    /// Writes down where the backup goes back; the card's root is above the data folder.
+    fn note_backup(&self) -> bool {
+        let root = self.backup.parent().and_then(Path::parent).and_then(Path::parent);
+        root.is_some_and(|root| crate::card::note_place(root, &self.backup, &self.destination).is_ok())
     }
 
     /// The backup as a path on the card, as C++ names it.

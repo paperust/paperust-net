@@ -3,13 +3,13 @@
 //! (as `UploadState` of C++ does) and take their place only when complete.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::names::is_safe_web_path;
-use crate::server::{DATA_DIR, image_cache_path};
+use crate::server::{DATA_DIR, LOCALE_PATH, image_cache_path};
 
 /// Room left free on the card whatever a sender offers: the reader's own files still fit.
 pub const FREE_RESERVE: u64 = 16 * 1024 * 1024;
@@ -42,33 +42,116 @@ pub struct Card {
     free: Option<FreeSpace>,
 }
 
-/// The names of temporary files and backups in the data folder: of web uploads, Calibre and
-/// LocalSend.
-const TEMPORARY_KINDS: [&str; 3] = ["upload", "calibre", "localsend"];
+/// The names of temporary files and backups in the data folder: of web uploads, Calibre,
+/// LocalSend and printouts.
+const TEMPORARY_KINDS: [&str; 4] = ["upload", "calibre", "localsend", "ipp"];
 /// Entries of the data folder looked at by [`sweep`].
 const MAX_SWEPT_ENTRIES: usize = 1024;
 
-/// Removes what interrupted receives left in the data folder of the card mounted at `root`:
-/// temporary files and backups of earlier copies (`.upload-*`, `.calibre-*`, `.localsend-*`
-/// ending in `.tmp` or `.bak`). Called at start, before anything receives. A backup is left
-/// only by a power loss between the two renames of a replacement; its book is lost with it.
-/// The number of files removed.
-pub fn sweep(root: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(root.join(DATA_DIR)) else { return 0 };
-    let mut removed = 0;
-    for entry in entries.take(MAX_SWEPT_ENTRIES).flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let ours = TEMPORARY_KINDS.iter().any(|kind| {
-            name.strip_prefix('.')
-                .and_then(|rest| rest.strip_prefix(kind))
-                .is_some_and(|rest| rest.starts_with('-') && (rest.ends_with(".tmp") || rest.ends_with(".bak")))
-        });
-        if ours && entry.file_type().is_ok_and(|kind| kind.is_file()) && std::fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+/// The ending of the note beside a backup that names the backup's place.
+const PLACE_NOTE: &str = ".path";
+/// The longest note read.
+const MAX_NOTE: u64 = 1024;
+
+/// What [`sweep`] did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Swept {
+    /// Temporary files, backups whose place has the new file, and stray notes removed.
+    pub removed: usize,
+    /// Backups put back in their empty place.
+    pub restored: usize,
+}
+
+/// The note beside `backup`: `<backup>.path`.
+fn place_note(backup: &Path) -> PathBuf {
+    let mut name = backup.file_name().unwrap_or_default().to_os_string();
+    name.push(PLACE_NOTE);
+    backup.with_file_name(name)
+}
+
+/// Before `target` is moved aside to `backup`, writes down where it goes back, as a card path
+/// from `root`, so that [`sweep`] can put it back after a power loss between the two renames
+/// of a replacement. A target outside `root` or not UTF-8 is refused.
+pub(crate) fn note_place(root: &Path, backup: &Path, target: &Path) -> io::Result<()> {
+    let refused = || io::Error::from(io::ErrorKind::InvalidInput);
+    let relative = target.strip_prefix(root).map_err(|_| refused())?;
+    let relative = relative.to_str().ok_or_else(refused)?;
+    let mut note = File::create(place_note(backup))?;
+    note.write_all(format!("/{}", relative.replace('\\', "/")).as_bytes())?;
+    note.sync_all()
+}
+
+/// Files of the reader's data folder that a replacement may target (the web server's locale
+/// upload): the only notes [`sweep`] follows into the data folder, which `Card::resolve`
+/// refuses as hidden.
+const DATA_FILES: [&str; 1] = [LOCALE_PATH];
+
+/// The place a note names: a card path [`Card::resolve`] takes, or one of [`DATA_FILES`].
+fn noted_place(card: &Card, note: &[u8]) -> Option<PathBuf> {
+    if let Ok(place) = card.resolve(note) {
+        return Some(place);
+    }
+    let known = DATA_FILES.iter().find(|file| file.as_bytes() == note)?;
+    Some(card.root().join(known.trim_start_matches('/')))
+}
+
+/// The backup is gone or not needed any more: its note goes too.
+pub(crate) fn forget_place(backup: &Path) {
+    let _ = std::fs::remove_file(place_note(backup));
+}
+
+/// Whether `name` is a file of an interrupted receive ending in `ending`.
+fn left_over(name: &str, ending: &str) -> bool {
+    TEMPORARY_KINDS.iter().any(|kind| {
+        name.strip_prefix('.')
+            .and_then(|rest| rest.strip_prefix(kind))
+            .is_some_and(|rest| rest.starts_with('-') && rest.ends_with(ending))
+    })
+}
+
+/// Clears what interrupted receives left in the data folder of the card mounted at `root`
+/// (`.upload-*`, `.calibre-*`, `.localsend-*`, `.ipp-*`), at start before anything receives:
+/// temporary files go; a backup of an earlier copy, left by a power loss between the two
+/// renames of a replacement, goes back to its place if the place is empty and goes if the
+/// new copy took it. A backup without a readable note of a safe place is left as it is.
+pub fn sweep(root: &Path) -> Swept {
+    let mut swept = Swept::default();
+    let data_dir = root.join(DATA_DIR);
+    let Ok(entries) = std::fs::read_dir(&data_dir) else { return swept };
+    let mut names: Vec<String> = entries
+        .take(MAX_SWEPT_ENTRIES)
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    // Backups before their notes.
+    names.sort_by_key(|name| name.ends_with(PLACE_NOTE));
+    let card = Card::new(root);
+    for name in names {
+        let file = data_dir.join(&name);
+        if left_over(&name, ".tmp") {
+            swept.removed += usize::from(std::fs::remove_file(&file).is_ok());
+        } else if left_over(&name, ".bak") {
+            let mut note = Vec::new();
+            let read =
+                File::open(place_note(&file)).and_then(|note_file| note_file.take(MAX_NOTE).read_to_end(&mut note));
+            let Some(place) = read.ok().and_then(|_| noted_place(&card, &note)) else { continue };
+            if place.exists() {
+                swept.removed += usize::from(std::fs::remove_file(&file).is_ok());
+            } else if std::fs::rename(&file, &place).is_ok() {
+                swept.restored += 1;
+            } else {
+                continue;
+            }
+            forget_place(&file);
+        } else if let Some(backup) = name.strip_suffix(PLACE_NOTE).filter(|backup| left_over(backup, ".bak")) {
+            // A note whose backup is gone: the replacement finished or never moved anything.
+            if !data_dir.join(backup).exists() {
+                swept.removed += usize::from(std::fs::remove_file(&file).is_ok());
+            }
         }
     }
-    removed
+    swept
 }
 
 /// Temporary files get distinct names within the process.
@@ -162,7 +245,7 @@ impl Incoming {
         let Some(file) = self.file.take() else { return Err(io::ErrorKind::NotConnected.into()) };
         file.sync_all()?;
         drop(file);
-        put_in_place(&self.temporary, &self.target)?;
+        put_in_place(&self.root, &self.temporary, &self.target)?;
         // A picture made of an earlier copy is stale, as after an upload over the web. The
         // cache is hidden, so it is no path `resolve` takes; it only differs from the checked
         // path in its last part.
@@ -182,7 +265,7 @@ impl Drop for Incoming {
 
 /// Renames `temporary` to `target`, keeping an earlier `target` aside until it is done, under
 /// a name no other file has (a rename would replace it on the host).
-fn put_in_place(temporary: &Path, target: &Path) -> io::Result<()> {
+fn put_in_place(root: &Path, temporary: &Path, target: &Path) -> io::Result<()> {
     if !target.exists() {
         return std::fs::rename(temporary, target);
     }
@@ -191,12 +274,23 @@ fn put_in_place(temporary: &Path, target: &Path) -> io::Result<()> {
         .map(|_| temporary.with_file_name(format!("{stem}-{:08x}.bak", crate::random_word())))
         .find(|backup| !backup.exists())
         .ok_or(io::ErrorKind::AlreadyExists)?;
-    std::fs::rename(target, &backup)?;
+    // A note that cannot be written (a nearly full card) does not stop the replacement: it
+    // goes on as before notes, and only a power loss in between would lose the old copy.
+    if note_place(root, &backup, target).is_err() {
+        forget_place(&backup);
+    }
+    if let Err(error) = std::fs::rename(target, &backup) {
+        forget_place(&backup);
+        return Err(error);
+    }
     if let Err(error) = std::fs::rename(temporary, target) {
-        let _ = std::fs::rename(&backup, target);
+        if std::fs::rename(&backup, target).is_ok() {
+            forget_place(&backup);
+        }
         return Err(error);
     }
     let _ = std::fs::remove_file(&backup);
+    forget_place(&backup);
     Ok(())
 }
 
@@ -266,20 +360,72 @@ mod tests {
         assert_eq!(std::fs::read(root.join("x.txt")).unwrap(), b"new");
         assert_eq!(std::fs::read(data.join(".test-00000000.bak")).unwrap(), b"stale", "not replaced");
 
-        for name in [".upload-00000001.tmp", ".calibre-00000002.bak", ".localsend-0000000a-12345678.bak"] {
-            std::fs::write(data.join(name), "left").unwrap();
-        }
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 64, "no backup or note of ours is left");
+
+        std::fs::write(data.join(".upload-00000001.tmp"), "left").unwrap();
         std::fs::write(data.join("settings.txt"), "keep").unwrap();
         std::fs::write(data.join(".calibre.tmp"), "keep").unwrap();
         std::fs::create_dir_all(data.join(".upload-dir.tmp")).unwrap();
-        assert_eq!(sweep(&root), 3);
+        // Power lost after the old copy went aside: it goes back to its empty place.
+        std::fs::create_dir_all(root.join("books")).unwrap();
+        std::fs::write(data.join(".calibre-00000002-0000aaaa.bak"), "old book").unwrap();
+        std::fs::write(data.join(".calibre-00000002-0000aaaa.bak.path"), "/books/a.epub").unwrap();
+        // Power lost after the new copy took the place: the old one goes.
+        std::fs::write(root.join("x.txt"), "newest").unwrap();
+        std::fs::write(data.join(".localsend-0000000a-12345678.bak"), "old").unwrap();
+        std::fs::write(data.join(".localsend-0000000a-12345678.bak.path"), "/x.txt").unwrap();
+        // Power lost before anything moved: a stray note.
+        std::fs::write(data.join(".upload-00000003.bak.path"), "/x.txt").unwrap();
+        // The locale file of the data folder, which `resolve` refuses: restored.
+        std::fs::write(data.join(".upload-00000006.bak"), "old locale").unwrap();
+        std::fs::write(data.join(".upload-00000006.bak.path"), LOCALE_PATH).unwrap();
+        // No note, or a note of a place off limits: left alone.
+        std::fs::write(data.join(".upload-00000004.bak"), "unknown").unwrap();
+        std::fs::write(data.join(".upload-00000005.bak"), "hostile").unwrap();
+        std::fs::write(data.join(".upload-00000005.bak.path"), "/../../etc/passwd").unwrap();
+
+        assert_eq!(sweep(&root), Swept { removed: 3, restored: 2 });
+        assert_eq!(std::fs::read(data.join("locale.txt")).unwrap(), b"old locale");
+        assert_eq!(std::fs::read(root.join("books/a.epub")).unwrap(), b"old book");
+        assert_eq!(std::fs::read(root.join("x.txt")).unwrap(), b"newest");
         let mut left: Vec<String> =
             std::fs::read_dir(&data).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        left.retain(|name| !name.starts_with(".test-"));
         left.sort();
-        assert_eq!(left.iter().filter(|name| name.starts_with(".test-")).count(), 64, "not ours");
-        assert!(left.contains(&"settings.txt".to_string()) && left.contains(&".calibre.tmp".to_string()));
-        assert!(left.contains(&".upload-dir.tmp".to_string()), "folders stay");
-        assert_eq!(sweep(&std::env::temp_dir().join("paperust-no-such-card")), 0);
+        assert_eq!(
+            left,
+            [
+                ".calibre.tmp",
+                ".upload-00000004.bak",
+                ".upload-00000005.bak",
+                ".upload-00000005.bak.path",
+                ".upload-dir.tmp",
+                "locale.txt",
+                "settings.txt"
+            ]
+        );
+        // A locale backup whose place has the new file: removed with its note.
+        std::fs::write(data.join(".upload-00000007.bak"), "older locale").unwrap();
+        std::fs::write(data.join(".upload-00000007.bak.path"), LOCALE_PATH).unwrap();
+        assert_eq!(sweep(&root), Swept { removed: 1, restored: 0 });
+        assert_eq!(std::fs::read(data.join("locale.txt")).unwrap(), b"old locale");
+        assert!(!data.join(".upload-00000007.bak.path").exists());
+        assert_eq!(sweep(&std::env::temp_dir().join("paperust-no-such-card")), Swept::default());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_note_that_cannot_be_written_does_not_stop_a_replacement() {
+        let root = std::env::temp_dir().join(format!("paperust-card-no-note-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (temporary, target) = (root.join(".test-1.tmp"), root.join("x.txt"));
+        std::fs::write(&temporary, "new").unwrap();
+        std::fs::write(&target, "old").unwrap();
+        // A target outside the given root cannot be noted.
+        put_in_place(Path::new("/elsewhere"), &temporary, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1, "no backup or note left");
         std::fs::remove_dir_all(&root).unwrap();
     }
 
