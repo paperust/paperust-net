@@ -13,6 +13,7 @@ pub mod mdns;
 pub mod names;
 mod page;
 pub mod server;
+pub mod sntp;
 mod worker;
 
 /// A random word, from the standard library's seeded hasher: each `RandomState` has fresh
