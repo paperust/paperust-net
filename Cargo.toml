@@ -1,20 +1,46 @@
 [package]
 name = "paperust-net"
-description = "The file web server of the reader: routes over a storage trait, name and path checks"
+description = "Transport-free cores of an e-reader's network services: file web server, Calibre, LocalSend, IPP, mDNS, SNTP"
+keywords = ["e-reader", "http-server", "calibre", "localsend", "ipp"]
+categories = ["network-programming", "web-programming::http-server", "embedded"]
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
+include = ["/src", "/assets", "/build.rs", "/Cargo.toml", "/README.md", "/LICENSE-*", "/NOTICE"]
 
+# A tag or rev is pinned on the git dependencies when the repositories are published. For local
+# work next to the sibling checkouts, `[patch]` in `../.cargo/config.toml` points them at
+# `../paperust-book` and `../paperust-image` (see README.md).
 [dependencies]
-paperust-formats.workspace = true
-paperust-text.workspace = true
+paperust-formats = { git = "https://github.com/paperust/paperust-book" }
+paperust-text = { git = "https://github.com/paperust/paperust-book" }
 
 [dev-dependencies]
-paperust-image.workspace = true
+paperust-image = { git = "https://github.com/paperust/paperust-image" }
 
 [build-dependencies]
 miniz_oxide = "0.9"
 
 [lints]
 workspace = true
+
+[workspace]
+resolver = "3"
+# fuzz/ is its own workspace, built with instrumentation by cargo-fuzz (`just fuzz`).
+exclude = ["fuzz"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/paperust/paperust-net"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
