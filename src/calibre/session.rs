@@ -62,6 +62,9 @@ const LIBRARY_NAME_CAP: usize = 64;
 const UUID_CAP: usize = 37;
 /// `msg_buf[256]` of DISPLAY_MESSAGE.
 const MESSAGE_CAP: usize = 256;
+/// `messageKind` of a DISPLAY_MESSAGE when the password was wrong (`MESSAGE_PASSWORD_ERROR`
+/// of Calibre's smart device driver).
+const MESSAGE_PASSWORD_ERROR: i64 = 1;
 /// `error_msg[128]`.
 const ERROR_MSG_CAP: usize = 128;
 /// Consecutive would-block reads after which a book transfer has stalled.
@@ -542,6 +545,13 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
 
     /// `calibre_handle_message`.
     fn handle_message(&mut self, payload: &[u8]) -> Result<(), Error> {
+        // `MESSAGE_PASSWORD_ERROR` of Calibre's smart device driver: the password hash did not
+        // match, and Calibre closes the connection without waiting for a reply. C passes it on
+        // as any message; here it ends the session as [`Error::Auth`], so that the screen can
+        // say the password is wrong.
+        if extract_int(payload, b"messageKind") == Some(MESSAGE_PASSWORD_ERROR) {
+            return Err(Error::Auth);
+        }
         if let Some(message) = extract_string(payload, b"message", MESSAGE_CAP) {
             self.events.on_message(until_nul(&message));
         }

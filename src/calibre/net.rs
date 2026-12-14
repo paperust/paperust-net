@@ -380,8 +380,10 @@ impl Events for Reporter {
 }
 
 /// The device as the firmware of C++ describes it, with the reader's formats.
-fn device_config() -> DeviceConfig {
+/// The device as Calibre sees it, with the uuid kept on the card at `card`.
+fn device_config(card: &std::path::Path) -> DeviceConfig {
     let mut config = DeviceConfig::new(crate::random_word);
+    config.set_device_store_uuid(super::identity::device_uuid(card, crate::random_word).as_bytes());
     config.set_device_name(DEVICE_NAME.as_bytes());
     config.set_manufacturer(DEVICE_NAME.as_bytes());
     for extension in EXTENSIONS {
@@ -442,7 +444,7 @@ fn run(options: Options, stop: Arc<AtomicBool>, updates: Updates<Update>) -> Opt
     let wire = Wire { stream, stop: Arc::clone(&stop) };
     let started = Instant::now();
     let clock = move || started.elapsed().as_millis() as u32;
-    let mut session = Session::new(device_config(), wire, card, reporter, clock);
+    let mut session = Session::new(device_config(&options.card), wire, card, reporter, clock);
     session.set_books_dir(books_dir.as_bytes());
     if !session.set_password(&options.password) {
         return Some(End::Failed(Error::Auth));
@@ -641,9 +643,12 @@ mod tests {
 
     #[test]
     fn the_device_offers_the_reader_formats() {
-        let config = device_config();
+        let card = std::env::temp_dir().join(format!("paperust-calibre-config-{}", std::process::id()));
+        let config = device_config(&card);
         assert_eq!(config.extensions().len(), EXTENSIONS.len());
         assert_eq!(config.device_name(), DEVICE_NAME.as_bytes());
         assert_eq!(config.device_store_uuid().len(), 36);
+        assert_eq!(device_config(&card).device_store_uuid(), config.device_store_uuid(), "kept on the card");
+        std::fs::remove_dir_all(&card).unwrap();
     }
 }

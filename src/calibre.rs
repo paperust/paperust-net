@@ -12,6 +12,7 @@
 
 pub mod config;
 pub mod discovery;
+pub mod identity;
 pub mod json;
 pub mod net;
 pub mod session;

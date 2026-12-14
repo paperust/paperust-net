@@ -267,7 +267,11 @@ fn without_an_answer_calibre_is_not_found_and_the_driver_waits_to_be_asked_again
 /// Files left in the reader's data folder (temporary books, backups).
 fn leftovers(root: &Path) -> Vec<String> {
     match std::fs::read_dir(root.join(".config/paperust")) {
-        Ok(entries) => entries.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect(),
+        // The device uuid is kept there on purpose.
+        Ok(entries) => entries
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != paperust_net::calibre::identity::FILE)
+            .collect(),
         Err(_) => Vec::new(),
     }
 }
@@ -350,5 +354,47 @@ fn books_of_a_stopped_session_are_still_told() {
     assert!(!driver.running());
     let mut buf = [0u8; 16];
     assert_eq!(stream.read(&mut buf).unwrap(), 0, "the session has let go");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The `device_store_uuid` of the device's answer to the init info.
+fn device_uuid(init: &str) -> String {
+    let start = init.find(r#""device_store_uuid": ""#).unwrap() + r#""device_store_uuid": ""#.len();
+    init[start..start + 36].to_string()
+}
+
+#[test]
+fn the_device_uuid_is_the_same_in_every_session() {
+    let root = card("uuid");
+    let mut uuids = Vec::new();
+    for _ in 0..2 {
+        let calibre = Calibre::new();
+        let mut link = Link::start(options(&root, &calibre)).unwrap();
+        let mut stream = calibre.accept();
+        uuids.push(device_uuid(&handshake(&mut stream, "")));
+        drop(stream);
+        updates_until_end(&mut link);
+    }
+    assert_eq!(uuids[0], uuids[1]);
+    assert!(paperust_net::calibre::identity::valid_uuid(&uuids[0]), "{uuids:?}");
+    let kept = std::fs::read_to_string(root.join(".config/paperust/calibre-device.txt")).unwrap();
+    assert!(kept.contains(&uuids[0]), "{kept}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_wrong_password_ends_the_session_as_such() {
+    let root = card("wrong-password");
+    let calibre = Calibre::new();
+    let mut link = Link::start(options(&root, &calibre).with_password(b"secret")).unwrap();
+    let mut stream = calibre.accept();
+    send(&mut stream, r#"[9, {"passwordChallenge": "abc", "serverProtocolVersion": 1}]"#);
+    let init = receive(&mut stream);
+    assert!(init.contains(&sha1_hex(b"secretabc")), "{init}");
+    // Calibre's answer to a hash it does not accept, then it closes.
+    send(&mut stream, r#"[17, {"messageKind": 1, "currentLibraryName": "Lib", "currentLibraryUUID": "x"}]"#);
+    let updates = updates_until_end(&mut link);
+    assert_eq!(updates.last(), Some(&Update::Ended(End::Failed(Error::Auth))), "{updates:?}");
+    drop(stream);
     std::fs::remove_dir_all(&root).unwrap();
 }

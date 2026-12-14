@@ -354,14 +354,24 @@ fn library_info_is_kept_and_cleared() {
 #[test]
 fn display_message() {
     let mut s = session(script(&[
-        r#"[17, {"messageKind": 1, "message": "Caf\u00e9 \ud83d\ude00\nline"}]"#,
-        r#"[17, {"messageKind": 1}]"#,
+        r#"[17, {"messageKind": 3, "message": "Caf\u00e9 \ud83d\ude00\nline"}]"#,
+        r#"[17, {"messageKind": 3}]"#,
     ]));
     run(&mut s, 2);
     // "messageKind" is not "message": the scanner wants the closing quote after the key.
     assert_eq!(s.events().messages, vec!["Café 😀\nline".as_bytes().to_vec()]);
     // A message without text is still acknowledged.
     assert_eq!(out(&s), [OK_EMPTY, OK_EMPTY].concat());
+}
+
+#[test]
+fn a_password_error_message_ends_the_session() {
+    // `MESSAGE_PASSWORD_ERROR` of Calibre: sent without waiting for a reply, then Calibre
+    // closes. C passed it on as a message; here it is `Auth`, and nothing is sent.
+    let mut s = session(script(&[r#"[17, {"messageKind": 1, "currentLibraryName": "L", "currentLibraryUUID": "u"}]"#]));
+    assert_eq!(s.process(50), Err(Error::Auth));
+    assert!(s.events().messages.is_empty());
+    assert_eq!(out(&s), "");
 }
 
 #[test]
