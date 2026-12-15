@@ -10,7 +10,7 @@ fn name(text: &[u8]) -> Result<(), FileNameError> {
 }
 
 #[test]
-fn names_follow_cpp() {
+fn file_names_are_validated() {
     for ok in ["Books", "Book 1.epub", "Книги", "Sách", "Tiếng Việt", "Δοκιμή", "หนังสือ", "كتاب"]
     {
         assert_eq!(name(ok.as_bytes()), Ok(()), "{ok}");
@@ -40,7 +40,7 @@ fn names_follow_cpp() {
 }
 
 #[test]
-fn paths_follow_cpp() {
+fn web_paths_are_validated() {
     for (path, expected) in [
         (&b"/Books/Novel.epub"[..], true),
         ("/Книги/Sách.epub".as_bytes(), true),

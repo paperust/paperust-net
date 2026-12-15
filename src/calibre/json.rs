@@ -1,6 +1,6 @@
 //! The hand-written JSON scanner of `calibre_common.c`: it finds `"key":` anywhere in the
-//! text, without parsing the document, and reads the string or integer after it. The
-//! quirks of the C scanner are kept, so a message reads the same on both sides.
+//! text, without parsing the document, and reads the string or integer after it. It is
+//! lenient: what it cannot read in a value is kept or skipped, never an error.
 
 use super::MAX_PATH_LEN;
 
@@ -48,8 +48,8 @@ fn push_utf8(out: &mut Vec<u8>, cp: u32, limit: usize) {
 }
 
 /// `json_decode_string`: decodes the escapes of a string value (without its quotes) into a
-/// buffer of `cap` bytes. As in C, a malformed `\u` escape yields `\u` and then the `u` again
-/// (the C pointer stays on it), lone surrogates are encoded as they are, a character that
+/// buffer of `cap` bytes. A malformed `\u` escape is kept as it is, like an unknown escape; a
+/// lone surrogate becomes U+FFFD, so the result is UTF-8 when the input is; a character that
 /// does not fit whole is dropped, and `\u0000` yields a NUL byte.
 pub fn decode_string(src: &[u8], cap: usize) -> Vec<u8> {
     let limit = cap.saturating_sub(1);
@@ -82,16 +82,13 @@ pub fn decode_string(src: &[u8], cap: usize) -> Vec<u8> {
             b'u' => {
                 let unit = if s + 5 <= end { src.get(s + 1..s + 5).and_then(hex4) } else { None };
                 let Some(mut cp) = unit else {
-                    // Copied literally; the `u` is read again as a plain byte.
-                    for byte in *b"\\u" {
-                        if out.len() < limit {
-                            out.push(byte);
-                        }
-                    }
+                    // Kept literally: the backslash, then the `u` and the rest as plain bytes.
+                    // The loop bound left room for the backslash.
+                    out.push(b'\\');
                     continue;
                 };
                 s += 5;
-                // A high surrogate takes a following low one; a lone one is encoded as it is.
+                // A high surrogate takes a following low one; a lone one is no character.
                 if (0xD800..=0xDBFF).contains(&cp)
                     && s + 6 <= end
                     && at(s) == b'\\'
@@ -101,6 +98,9 @@ pub fn decode_string(src: &[u8], cap: usize) -> Vec<u8> {
                 {
                     s += 6;
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+                }
+                if (0xD800..=0xDFFF).contains(&cp) {
+                    cp = 0xFFFD;
                 }
                 push_utf8(&mut out, cp, limit);
             }

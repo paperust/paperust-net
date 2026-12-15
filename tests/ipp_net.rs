@@ -145,7 +145,7 @@ fn jobs_are_printed_to_printouts() {
     assert!(updates.contains(&Update::Printed { path: "/printouts/print-000043.bmp".into() }));
     assert_eq!(std::fs::read(root.join("printouts/print-000041.bmp")).unwrap(), b"earlier");
 
-    // The page as C++ stores it: 1-bit, the screen's size, black where the job was.
+    // The page as it is stored: 1-bit, the screen's size, black where the job was.
     let file = std::fs::File::open(root.join("printouts/print-000042.bmp")).unwrap();
     let mut bitmap = paperust_image::BmpReader::new(std::io::BufReader::new(file), false).unwrap();
     assert_eq!((bitmap.width(), bitmap.height(), bitmap.bpp()), (16, 8, 1));
@@ -172,24 +172,35 @@ fn jobs_are_printed_to_printouts() {
 }
 
 #[test]
-fn a_job_of_several_pages_keeps_the_first_as_cpp_does() {
+fn a_job_of_several_pages_prints_every_page() {
     let root = card("pages");
     let mut link = Link::start(options(&root)).unwrap();
     let port = link.port();
-    // A black page, then a white one: only the first is decoded, the rest drained.
+    // A black page, then two white ones: one printout each, in order.
     let doc = urf_pages(&[(16, 8, 0), (16, 8, 255), (16, 8, 255)]);
     assert_eq!(post(port, &print_job(1, "image/urf", &doc), false).map(|(_, ipp)| ipp), Some(proto::STATUS_OK));
-    let updates = updates_until(&mut link, |updates| printed(updates) == 1);
-    assert_eq!(updates.iter().filter(|update| **update == Update::Printing).count(), 1, "{updates:?}");
+    let updates = updates_until(&mut link, |updates| printed(updates) == 3);
+    let paths: Vec<_> = updates
+        .iter()
+        .filter_map(|update| match update {
+            Update::Printed { path } => Some(path.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths, ["/printouts/print-000000.bmp", "/printouts/print-000001.bmp", "/printouts/print-000002.bmp"]);
     drop(link);
-    let names: Vec<_> =
+    let mut names: Vec<_> =
         std::fs::read_dir(root.join("printouts")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-    assert_eq!(names, ["print-000000.bmp"]);
-    let file = std::fs::File::open(root.join("printouts/print-000000.bmp")).unwrap();
-    let mut bitmap = paperust_image::BmpReader::new(std::io::BufReader::new(file), false).unwrap();
-    let mut row = [0u8; 4];
-    bitmap.read_raw_row(&mut row, 0).unwrap();
-    assert_eq!(&row[..2], &[0, 0], "the black first page");
+    names.sort();
+    assert_eq!(names, ["print-000000.bmp", "print-000001.bmp", "print-000002.bmp"]);
+    for (name, first_row) in [("print-000000.bmp", [0, 0]), ("print-000001.bmp", [0xFF, 0xFF])] {
+        let file = std::fs::File::open(root.join("printouts").join(name)).unwrap();
+        let mut bitmap = paperust_image::BmpReader::new(std::io::BufReader::new(file), false).unwrap();
+        let mut row = [0u8; 4];
+        bitmap.read_raw_row(&mut row, 0).unwrap();
+        assert_eq!(&row[..2], &first_row, "{name}");
+    }
+    assert_eq!(std::fs::read_dir(root.join(".config/paperust")).unwrap().count(), 0, "no temporary file is left");
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -265,7 +276,7 @@ fn the_printer_is_found_over_mdns() {
     options.advertising = Some(Advertising { bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), interface: None, group });
     let link = Link::start(options).unwrap();
     let mut buf = [0u8; 1500];
-    // The announcement: every record, the TXT record of C++ among them.
+    // The announcement: every record, the TXT record among them.
     let len = client.recv(&mut buf).unwrap();
     let announcement = &buf[..len];
     let has = |packet: &[u8], needle: &[u8]| packet.windows(needle.len()).any(|window| window == needle);

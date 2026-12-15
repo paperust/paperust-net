@@ -31,7 +31,8 @@ web file manager on top of the HTTP core is
   and collision names (` (1)` to ` (99)`).
 - **IPP** printer (`ipp`): the HTTP loop with identity and chunked bodies, the IPP request parser
   and response writer, the printer object, streaming Apple (URF) and PWG raster decoding, and
-  page scaling with Floyd-Steinberg dithering into 1-bit pages, saved as BMP printouts.
+  page scaling with Floyd-Steinberg dithering into 1-bit pages, every page of a job saved as a
+  BMP printout once the job is accepted.
 - **mDNS / DNS-SD** responder for one service instance (`mdns`), used to advertise the printer
   as `_ipp._tcp` with the `_universal` subtype.
 - **SNTP** client (`sntp`) for the clock.
@@ -60,7 +61,8 @@ the matching code of PapyriX, and file data streams to the card instead of being
   (32) headers, chunk lines of 127 bytes, JSON bodies of 16 KiB read to a nesting depth of
   `MAX_DEPTH` (10); a read that stalls for 2.5 s or a connection longer than 120 s ends.
 - IPP: pages of at most `MAX_WIDTH_PX` × `MAX_HEIGHT_PX` (2560 × 4096), one row buffer, so
-  memory does not depend on page or job size; at most 64 headers and 64 requests per connection,
+  memory does not depend on page or job size; `ipp::net::MAX_PAGES` (100) pages printed per job,
+  the rest drained; at most 64 headers and 64 requests per connection,
   responses of `RESPONSE_CAP` (4 KiB), a read stall of 2.5 s and 120 s per connection.
 - Given a `card::FreeSpace` measure, LocalSend and the printer refuse a file that would leave
   less than `card::FREE_RESERVE` (16 MiB) free on the card.
