@@ -9,7 +9,7 @@ checked paths, so the same code runs on the device (Rust `std` on ESP-IDF), in t
 and in tests with scripted peers. `std::net` runners put each service on a thread of its own.
 The firmware (`firmware/paperust-fw`) and the simulator (`bins/paperust-sim`) of the paperust
 repository run these services when
-[paperust-app](https://github.com/paperust/paperust-app) asks for one (`Shell::service`).
+[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) asks for one (`Shell::service`).
 
 ## Features
 
