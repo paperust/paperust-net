@@ -4,11 +4,10 @@ Copyright (c) 2026 The Paperust contributors
 Licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE) or the
 MIT license (LICENSE-MIT), at your option.
 
-This software is a Rust port of parts of the PapyriX e-reader firmware
-(https://github.com/bigbag/papyrix-reader). Algorithms, data formats, tables and
-the reference behaviour come from it, and the tests compare the output of this
-code with the output of its C++ sources. PapyriX is distributed under the
-following license:
+This software contains code derived from the PapyriX e-reader firmware
+(https://github.com/bigbag/papyrix-reader): algorithms, data formats and tables,
+and the tests compare the output of this code with the output of its C++
+sources. PapyriX is distributed under the following license:
 
 MIT License
 
