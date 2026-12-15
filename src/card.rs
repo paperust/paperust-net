@@ -9,7 +9,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::names::is_safe_web_path;
-use crate::server::{DATA_DIR, LOCALE_PATH, image_cache_path};
+
+/// The folder of the reader's own files, relative to the card (`PAPYRIX_DIR`): temporary files
+/// of a receive and the notes of [`sweep`] live there.
+pub const DATA_DIR: &str = ".config/paperust";
+/// Where an uploaded translation goes (`LOCALE_PATH`): the one file of the data folder that a
+/// replacement may target.
+pub const LOCALE_PATH: &str = "/.config/paperust/locale.txt";
 
 /// Room left free on the card whatever a sender offers: the reader's own files still fit.
 pub const FREE_RESERVE: u64 = 16 * 1024 * 1024;
@@ -72,7 +78,7 @@ fn place_note(backup: &Path) -> PathBuf {
 /// Before `target` is moved aside to `backup`, writes down where it goes back, as a card path
 /// from `root`, so that [`sweep`] can put it back after a power loss between the two renames
 /// of a replacement. A target outside `root` or not UTF-8 is refused.
-pub(crate) fn note_place(root: &Path, backup: &Path, target: &Path) -> io::Result<()> {
+pub fn note_place(root: &Path, backup: &Path, target: &Path) -> io::Result<()> {
     let refused = || io::Error::from(io::ErrorKind::InvalidInput);
     let relative = target.strip_prefix(root).map_err(|_| refused())?;
     let relative = relative.to_str().ok_or_else(refused)?;
@@ -96,8 +102,34 @@ fn noted_place(card: &Card, note: &[u8]) -> Option<PathBuf> {
 }
 
 /// The backup is gone or not needed any more: its note goes too.
-pub(crate) fn forget_place(backup: &Path) {
+pub fn forget_place(backup: &Path) {
     let _ = std::fs::remove_file(place_note(backup));
+}
+
+/// `hiddenImageCachePath`: `/dir/photo.jpg` → `/dir/.photo.jpg.bmp`, long names bounded with
+/// an FNV-1a hash.
+pub fn image_cache_path(image: &str) -> String {
+    let (prefix, base) = match image.rfind('/') {
+        Some(slash) => (format!("{}/.", &image[..slash]), &image[slash + 1..]),
+        None => (".".to_string(), image),
+    };
+    let mut base = base.as_bytes().to_vec();
+    if base.len() + 5 > 250 {
+        let dot = base.iter().rposition(|byte| *byte == b'.');
+        let extension = match dot {
+            Some(dot) if base.len() - dot <= 5 => base[dot..].to_vec(),
+            _ => Vec::new(),
+        };
+        let hash = base.iter().fold(2_166_136_261u32, |hash, byte| (hash ^ u32::from(*byte)).wrapping_mul(16_777_619));
+        let mut stem = 250 - 5 - extension.len() - 9;
+        while stem > 0 && base.get(stem).is_some_and(|byte| byte & 0xC0 == 0x80) {
+            stem -= 1;
+        }
+        base.truncate(stem);
+        base.extend_from_slice(format!("~{hash:08x}").as_bytes());
+        base.extend_from_slice(&extension);
+    }
+    format!("{prefix}{}.bmp", String::from_utf8_lossy(&base))
 }
 
 /// Whether `name` is a file of an interrupted receive ending in `ending`.

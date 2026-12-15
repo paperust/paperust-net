@@ -1,6 +1,6 @@
 # paperust-net
 
-Network services: web server, Calibre wireless device, LocalSend receiver, IPP printer, mDNS and SNTP.
+Network services: HTTP server core, Calibre wireless device, LocalSend receiver, IPP printer, mDNS and SNTP.
 
 The network layer of [Paperust](https://github.com/paperust/paperust), an independent firmware
 for Xteink e-paper readers. The protocol cores do no I/O of their own: bytes come and go through
@@ -9,22 +9,20 @@ checked paths, so the same code runs on the device (Rust `std` on ESP-IDF), in t
 and in tests with scripted peers. `std::net` runners put each service on a thread of its own.
 The firmware (`firmware/paperust-fw`) and the simulator (`bins/paperust-sim`) of the paperust
 repository run these services when
-[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) asks for one (`Shell::service`).
+[paperust-app](https://github.com/paperust/paperust/tree/main/crates/paperust-app) asks for one (`Shell::service`); the reader's
+web file manager on top of the HTTP core is
+[paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
 
 ## Features
 
-- **File web server** (`http`, `server`, `names`, `card`): an HTTP/1.1 server over any byte
-  stream (`http::Connection`, implemented for `TcpStream`), one request per connection, and the
-  routes of the reader's web page as `server::Server`: the page itself, `/api/status`,
-  `/api/files`, `/download`, `/upload`, `/mkdir`, `/delete`, `/rename`, and the upload and
-  removal of a translation file and of `/firmware.bin`. The page (`assets/app.html`) is gzipped
-  into the binary at build time (`build.rs`) and served with an `ETag`. Uploads go to a temporary
-  file in the data folder and are renamed into place when complete; deleted paths are reported
-  by `Server::take_deleted`. `Server::restrict_origins` and `Server::restrict_hosts` refuse
-  requests from pages of other origins and DNS rebinding. `Server::require_code` answers only
-  requests that carry an access code (the `paperust_code` cookie the page sets after
-  `/?code=`, or the `X-Paperust-Code` header); the page itself loads without it and asks for
-  the code.
+- **HTTP server core** (`http`): an HTTP/1.1 server over any byte stream (`http::Connection`,
+  implemented for `TcpStream`), one request per connection, with query and form arguments and
+  multipart uploads streamed to an `UploadSink`; the application implements `http::Handler`.
+- **Names and the card** (`names`, `card`): the checks of the names and paths a browser or a
+  sender gives, and `card::Card`, which receives a file into a temporary file in the reader's
+  data folder (`card::DATA_DIR`) and renames it into place when complete. `card::note_place` and
+  `card::forget_place` record a replacement in progress, and `card::sweep` clears temporary files
+  and puts back a file moved aside by a power loss.
 - **Calibre** wireless device client (`calibre`): UDP discovery, the length-prefixed JSON
   session of Calibre's smart device driver with the SHA-1 password answer, books streamed to
   storage below the books folder and deleted on request, and a device uuid kept on the card.
@@ -47,16 +45,13 @@ repository run these services when
 Everything from the network is hostile. Every buffer has a fixed bound, most of them those of
 the matching code of PapyriX, and file data streams to the card instead of being held whole.
 
-- Web server (`http`): lines and request targets of at most `MAX_LINE_LEN` and `MAX_URI_LEN`
+- HTTP core (`http`): lines and request targets of at most `MAX_LINE_LEN` and `MAX_URI_LEN`
   (4 KiB), `MAX_QUERY_ARGS` (256) query arguments, `MAX_POST_ARGS` (32) form fields of at most
   `MAX_POST_ARG_LEN` (16 KiB), multipart boundaries of `MAX_BOUNDARY_LEN` (70), `MAX_LINE_WAIT`
   (5 s) per line and `MAX_HEADER_WAIT` (10 s) for the request line and all headers together.
-- Access code: compared in constant time; after `server::MAX_WRONG_CODES` (10) wrong codes a
-  server refuses every request until a new one starts. Requests without a code do not count.
 - Names and paths (`names`): names of at most `MAX_FILE_NAME_BYTES` (255), paths of at most
   `MAX_FILE_PATH_BYTES` (1023), valid UTF-8, no hidden, `.` or `..` components, backslashes or
-  control bytes; `is_safe_web_path` guards every write of every receiver, and `Server` maps any
-  path that is not plain names to one on which every `std::fs` call fails.
+  control bytes; `is_safe_web_path` guards every write of every receiver.
 - Calibre: messages of at most `MAX_MSG_LEN` (1 MiB), books of at most `MAX_BOOK_SIZE`
   (100 MiB) in `FILE_CHUNK_SIZE` (4 KiB) pieces, 20 discovery broadcasts 500 ms apart, a session
   ended after 5 minutes without a message (`calibre::net::IDLE_LIMIT`).
@@ -77,31 +72,40 @@ the matching code of PapyriX, and file data streams to the card instead of being
   to 2100.
 - Passwords (Calibre) stay out of `Debug` output and logs.
 - `unsafe_code = "forbid"` for the whole workspace; there is no `unwrap` or `expect` outside the
-  tests. The HTTP server is fuzzed (see [Fuzzing](#fuzzing)).
+  tests. The HTTP core is fuzzed (see [Fuzzing](#fuzzing)).
 
 ## Usage
 
-The web server over a card mounted at `/sdcard`, on a plain `TcpListener`:
+The HTTP core with a handler of one route, on a plain `TcpListener`:
 
 ```rust
 use std::net::TcpListener;
 
-use paperust_net::http::serve;
-use paperust_net::server::{Host, Server, Status};
+use paperust_net::http::{Handler, Request, Response, UploadSink, serve};
 
-struct Device;
+struct Hello;
 
-impl Host for Device {
-    fn status(&self) -> Status {
-        Status { version: "0.1.0".into(), ip: "192.168.1.20".into(), ..Status::default() }
+impl UploadSink for Hello {
+    fn start(&mut self, _request: &Request, _file_name: &[u8]) {}
+    fn write(&mut self, _data: &[u8]) {}
+    fn end(&mut self) {}
+    fn abort(&mut self) {}
+}
+
+impl Handler for Hello {
+    fn takes_upload(&self, _request: &Request) -> bool {
+        false
+    }
+
+    fn handle(&mut self, request: &Request) -> Response {
+        Response::text(200, format!("hello from {}", request.path))
     }
 }
 
 fn main() -> std::io::Result<()> {
-    let mut server = Server::new("/sdcard", Device);
     let listener = TcpListener::bind("0.0.0.0:8080")?;
     for stream in listener.incoming() {
-        serve(&mut stream?, &mut server);
+        serve(&mut stream?, &mut Hello);
     }
     Ok(())
 }
@@ -114,7 +118,7 @@ All tools come from the Nix dev shell (`flake.nix`).
 ```sh
 nix develop -c just check     # cargo fmt --check, clippy -D warnings, tests
 nix develop -c just test      # tests only
-nix develop -c just fuzz 60   # fuzz the HTTP server for 60 s (see below)
+nix develop -c just fuzz 60   # fuzz the HTTP core for 60 s (see below)
 ```
 
 The other Paperust libraries are git dependencies on `github.com/paperust/*`. To build this
@@ -127,7 +131,7 @@ other repositories. See [Development setup](https://github.com/paperust/paperust
 and [Library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories).
 
 The tests of this crate read none of the test-data directories (`PAPERUST_FORMATS_DIR`,
-`PAPERUST_FONTS_DIR`, `PAPERUST_IMAGE_DIR`).
+`PAPERUST_IMAGE_DIR`).
 
 CI (`.github/workflows/check.yaml`) checks out every library repository and the `tools/siblings`
 folder of the paperust repository next to this one (with `SIBLINGS_TOKEN`), installs the shared
@@ -143,12 +147,10 @@ PapyriX, one Rust test per C++ block, with the C++ expectation messages:
 | `IppTest.cpp` | `tests/ipp.rs` |
 | `LocalsendTest.cpp` | `tests/localsend.rs` |
 | `WebFileNameValidationTest.cpp` | `tests/names.rs` |
-| `UploadStateTest.cpp` (the cases that need no failing card) | `tests/server.rs` |
 
 The Calibre client has no C++ tests: `tests/calibre.rs` replays scripted sessions through an
 in-memory transport and compares the replies byte for byte with what the format strings of the C
-client produce. `tests/server.rs` also drives the routes and limits over scripted connections and
-tries to leave the card. The `*_net.rs` tests run the Calibre, LocalSend, IPP and SNTP runners
+client produce. The `*_net.rs` tests run the Calibre, LocalSend, IPP and SNTP runners
 over real sockets on localhost against fake peers (the IPP test also queries the mDNS
 responder, and reads the printouts back with paperust-image).
 
@@ -156,8 +158,9 @@ responder, and reads the printouts back with paperust-image).
 
 `fuzz/` is a separate Cargo workspace for `cargo fuzz`, with one target:
 
-- `http`: arbitrary bytes as a request to `http::serve` with a `server::Server` over a scratch
-  card in the temporary folder.
+- `http`: arbitrary bytes as a request to `http::serve`, with a handler that takes every upload
+  and answers every request. The routes of the reader's web file manager are fuzzed in
+  [paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
 
 ```sh
 nix develop -c just fuzz         # every target for 300 s
@@ -172,14 +175,12 @@ input. The corpus grows in `fuzz/corpus/<target>` (not committed), findings land
 
 ## Paperust dependencies
 
-Normal dependencies:
-[paperust-formats](https://github.com/paperust/paperust-formats) (which files count as books for
-the web server) and [paperust-text](https://github.com/paperust/paperust-text) (NFC of file
+Normal dependency: [paperust-text](https://github.com/paperust/paperust-text) (NFC of file
 names). Dev dependency: [paperust-image](https://github.com/paperust/paperust-image) (reading
 printouts back in tests).
 
-Used by [paperust](https://github.com/paperust/paperust): the firmware (`firmware/paperust-fw`)
-and the simulator (`bins/paperust-sim`).
+Used by [paperust](https://github.com/paperust/paperust): paperust-web, the firmware
+(`firmware/paperust-fw`) and the simulator (`bins/paperust-sim`).
 
 ## Documentation
 
