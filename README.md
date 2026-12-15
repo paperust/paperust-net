@@ -52,19 +52,19 @@ peers. `just fuzz` feeds the HTTP server generated requests.
 
 ## Development
 
-The crate depends on [paperust-book] (`paperust-formats`, `paperust-text`) and, for tests, on
+The crate depends on [paperust-formats] and [paperust-text] and, for tests, on
 [paperust-image] by git (a tag is pinned at publication). To work against local checkouts, place
 the repositories side by side and put the shared Cargo configuration in their parent directory:
 
 ```text
 <root>/.cargo/config.toml   [patch."https://github.com/paperust/<repo>"] -> <root>/<repo>
 <root>/paperust-net/        this repository
-<root>/paperust-book/
-<root>/paperust-image/
+<root>/paperust-formats/    <root>/paperust-text/    <root>/paperust-image/
+<root>/paperust-*/          every other library repository (Cargo loads every patch)
 ```
 
 The firmware repository keeps that file in `tools/siblings/config.toml` and installs it with
-`just siblings`. Until the repositories are published, `Cargo.lock` must hold the patched
+`just siblings`; CI copies it from a checkout of the firmware repository. Until the repositories are published, `Cargo.lock` must hold the patched
 packages; without it Cargo first tries to fetch the GitHub URLs.
 
 ```sh
@@ -80,5 +80,6 @@ Liashkov); see [NOTICE](NOTICE).
 
 [PapyriX]: https://github.com/bigbag/papyrix-reader
 [Paperust]: https://github.com/paperust/paperust
-[paperust-book]: https://github.com/paperust/paperust-book
+[paperust-formats]: https://github.com/paperust/paperust-formats
+[paperust-text]: https://github.com/paperust/paperust-text
 [paperust-image]: https://github.com/paperust/paperust-image
