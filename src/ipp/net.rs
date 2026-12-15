@@ -6,9 +6,9 @@
 //! drops the [`Link`] to stop it, which waits for the thread (at most [`JOIN_WAIT`]).
 //!
 //! Every page of a job (up to [`MAX_PAGES`]) is scaled to the screen, dithered to one bit, and
-//! stored as a 1-bit BMP `print-NNNNNN.bmp` in the printouts folder: written to a temporary
-//! file when the page is complete and renamed into place when the service accepts the whole
-//! job.
+//! stored as a 1-bit BMP `print-NNNNNN.bmp` in the printouts folder: written to a closed
+//! temporary file when the page is complete, and renamed to the next free name when the
+//! service accepts the whole job.
 //!
 //! Everything from the network is hostile. The core bounds lines, headers, bodies and pages;
 //! the socket here bounds time: a read gets nothing for 2.5 s, or the connection reaches 120 s
@@ -27,7 +27,7 @@ use super::http::HttpConnection;
 use super::scaler::ScaledPageSink;
 use super::service::{Service, ServiceConfig};
 use super::transport::Transport;
-use crate::card::{Card, FreeSpace, Incoming};
+use crate::card::{Card, FreeSpace, Staged};
 use crate::mdns::{self, Advertiser, Responder, ServiceInfo};
 use crate::worker::{self, Updates, Worker};
 
@@ -56,8 +56,9 @@ const ANNOUNCE_AGAIN: Duration = Duration::from_secs(1);
 /// Names tried for a printout (`allocatePrintName(..., 64, ...)`).
 const NAME_ATTEMPTS: u32 = 64;
 /// Pages printed of one job; the rest are drained unprinted. A bound on the files one job
-/// leaves on the card.
-pub const MAX_PAGES: u32 = 100;
+/// leaves on the card, equal to the printouts the reader's printer screen pages through, so a
+/// whole job can be looked at.
+pub const MAX_PAGES: u32 = 64;
 /// Entries of the printouts folder read for the next sequence number.
 const MAX_SCANNED: usize = 4096;
 /// The stack of the printer thread; the core's buffers are on the heap.
@@ -160,9 +161,9 @@ pub enum Update {
     Ready,
     /// A page is coming.
     Printing,
-    /// A page was stored at `path`, from the card's root (`/printouts/print-000001.bmp`); a job
-    /// of several pages reports each.
-    Printed { path: String },
+    /// A job was stored: the paths of its pages in order, from the card's root
+    /// (`/printouts/print-000001.bmp`). Never empty.
+    Printed { paths: Vec<String> },
     /// The job did not print: refused, broken, or no room or name on the card.
     PrintFailed,
     /// The printer could not start (the port); the last update.
@@ -289,15 +290,8 @@ fn bmp(bits: &[u8], width: i32, height: i32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A complete page of the job being received, in a temporary file until the job is accepted.
-struct StagedPage {
-    incoming: Incoming,
-    path: String,
-    sequence: u32,
-}
-
-/// The page consumer: rows into a page of its own; each complete page goes to a temporary file,
-/// and the files take their places when the job is accepted.
+/// The page consumer: rows into a page of its own; each complete page goes to a closed
+/// temporary file, and the files take their places when the job is accepted.
 struct PrinterSink {
     card: Card,
     folder: String,
@@ -305,8 +299,8 @@ struct PrinterSink {
     height: i32,
     row_bytes: usize,
     page: Vec<u8>,
-    /// The complete pages of the job, waiting for its acceptance.
-    staged: Vec<StagedPage>,
+    /// The complete pages of the job, waiting for its acceptance. They hold no open file.
+    staged: Vec<Staged>,
     /// A complete page of the job could not be staged: the job prints nothing.
     unstored: bool,
     next_sequence: u32,
@@ -344,25 +338,29 @@ impl PrinterSink {
         greatest.map_or(0, |greatest| greatest.saturating_add(1))
     }
 
-    /// Writes the page to a temporary file for the next free `print-NNNNNN.bmp` after the pages
-    /// staged before it (`savePrintout`).
-    fn stage(&self) -> Option<StagedPage> {
+    /// Writes the page to a closed temporary file.
+    fn stage(&self) -> Option<Staged> {
         let image = bmp(&self.page, self.width, self.height)?;
         if !self.card.fits(image.len() as u64) {
             return None;
         }
+        self.card.stage(&image, "ipp").ok()
+    }
+
+    /// Puts a staged page in the next free `print-NNNNNN.bmp` (`savePrintout`); its card path.
+    /// The name is chosen now, not when the page was staged, so a file that came meanwhile is
+    /// not replaced.
+    fn place(&mut self, page: &Staged) -> Option<String> {
         let folder = self.folder.trim_end_matches('/');
         std::fs::create_dir_all(self.card.resolve(folder.as_bytes()).ok()?).ok()?;
-        let mut sequence = match self.staged.last() {
-            Some(page) => page.sequence.checked_add(1)?,
-            None => self.next_sequence,
-        };
+        let mut sequence = self.next_sequence;
         for _ in 0..NAME_ATTEMPTS {
             let path = format!("{folder}/print-{sequence:06}.bmp");
             if !self.card.resolve(path.as_bytes()).ok()?.exists() {
-                let mut incoming = self.card.incoming(path.as_bytes(), "ipp").ok()?;
-                incoming.write_all(&image).ok()?;
-                return Some(StagedPage { incoming, path, sequence });
+                page.place(&self.card, path.as_bytes()).ok()?;
+                // The last number has no successor: it stays, and the next page finds it taken.
+                self.next_sequence = sequence.saturating_add(1);
+                return Some(path);
             }
             sequence = sequence.checked_add(1)?;
         }
@@ -428,21 +426,30 @@ impl ScaledPageSink for PrinterSink {
         }
     }
 
-    /// `onJobAccepted`: the pages are kept only now, all of them or none.
+    /// `onJobAccepted`: the pages take their places only now, in order, and one update tells
+    /// the job. If a page cannot take its place, the pages before it stay and the rest are
+    /// dropped; `Printed` lists the pages kept, `PrintFailed` tells that none was.
     fn on_job_accepted(&mut self) {
         let staged = std::mem::take(&mut self.staged);
         if std::mem::take(&mut self.unstored) {
             self.updates.send(Update::PrintFailed);
             return;
         }
-        for page in staged {
-            if page.incoming.commit().is_err() {
-                self.updates.send(Update::PrintFailed);
-                return;
+        if staged.is_empty() {
+            return;
+        }
+        let mut paths = Vec::with_capacity(staged.len());
+        for page in &staged {
+            match self.place(page) {
+                Some(path) => paths.push(path),
+                None => break,
             }
-            // The last number has no successor: it stays, and the next page finds it taken.
-            self.next_sequence = page.sequence.saturating_add(1);
-            self.updates.send(Update::Printed { path: page.path });
+        }
+        // One update per job: the response to the client waits for this send.
+        if paths.is_empty() {
+            self.updates.send(Update::PrintFailed);
+        } else {
+            self.updates.send(Update::Printed { paths });
         }
     }
 }
@@ -698,6 +705,78 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink on a fresh card folder, and the main loop's end of its queue.
+    fn sink(name: &str) -> (PrinterSink, std::sync::mpsc::Receiver<Update>, PathBuf) {
+        let root = std::env::temp_dir().join(format!("paperust-ipp-sink-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (updates, receiver) = worker::queue(&stop);
+        (PrinterSink::new(Card::new(&root), FOLDER.into(), 8, 2, updates), receiver, root)
+    }
+
+    /// The updates queued but `Printing`, the progress news that may be dropped.
+    fn told(updates: &std::sync::mpsc::Receiver<Update>) -> Vec<Update> {
+        updates.try_iter().filter(|update| *update != Update::Printing).collect()
+    }
+
+    /// One page through the sink, black when `black`.
+    fn page(sink: &mut PrinterSink, index: u32, black: bool) {
+        assert!(sink.on_scaled_page_begin(index, 0, 0, 8, 2));
+        for y in 0..2 {
+            assert!(sink.on_scaled_row(y, 0, &[if black { 0xFF } else { 0 }], 8));
+        }
+        sink.on_scaled_page_end(true, index);
+    }
+
+    #[test]
+    fn a_long_job_is_staged_in_closed_files_and_told_once() {
+        // More pages than the device's FAT opens files and than the queue holds updates: the
+        // staged pages hold no open file, and the job is one update.
+        let (mut sink, updates, root) = sink("long");
+        for index in 0..40 {
+            page(&mut sink, index, index == 0);
+        }
+        assert_eq!(told(&updates), [], "nothing told before the job is accepted");
+        assert!(!root.join("printouts").exists());
+        sink.on_job_accepted();
+        let [Update::Printed { paths }] = &told(&updates)[..] else { panic!("one update per job") };
+        assert_eq!(paths.len(), 40);
+        assert_eq!(paths[0], "/printouts/print-000000.bmp");
+        assert_eq!(paths[39], "/printouts/print-000039.bmp");
+        assert_eq!(std::fs::read_dir(root.join("printouts")).unwrap().count(), 40);
+        assert_eq!(std::fs::read_dir(root.join(crate::card::DATA_DIR)).unwrap().count(), 0, "no temporary file");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn names_are_chosen_when_the_job_is_accepted() {
+        let (mut sink, updates, root) = sink("names");
+        page(&mut sink, 0, true);
+        page(&mut sink, 1, false);
+        // A file that came while the job was read keeps its place.
+        std::fs::create_dir_all(root.join("printouts")).unwrap();
+        std::fs::write(root.join("printouts/print-000000.bmp"), "meanwhile").unwrap();
+        sink.on_job_accepted();
+        let paths = vec!["/printouts/print-000001.bmp".to_string(), "/printouts/print-000002.bmp".to_string()];
+        assert_eq!(told(&updates), [Update::Printed { paths }]);
+        assert_eq!(std::fs::read(root.join("printouts/print-000000.bmp")).unwrap(), b"meanwhile");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_refused_job_leaves_no_temporary_file() {
+        let (mut sink, updates, root) = sink("refused");
+        page(&mut sink, 0, true);
+        page(&mut sink, 1, true);
+        assert_eq!(std::fs::read_dir(root.join(crate::card::DATA_DIR)).unwrap().count(), 2);
+        assert!(sink.abandon());
+        assert_eq!(std::fs::read_dir(root.join(crate::card::DATA_DIR)).unwrap().count(), 0);
+        sink.on_job_accepted();
+        assert_eq!(told(&updates), [], "an abandoned job tells nothing");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn printout_names_and_the_uuid() {
