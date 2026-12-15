@@ -283,6 +283,41 @@ pub struct Server<H: Host> {
     deleted: Vec<String>,
     allowed_origins: Option<Vec<String>>,
     allowed_hosts: Option<Vec<String>>,
+    access: Option<Access>,
+}
+
+/// The cookie the page keeps the access code in.
+const ACCESS_COOKIE: &str = "paperust_code";
+/// Wrong access codes a server takes before it refuses every request: with a random code of a
+/// few symbols, a guess within them is hopeless.
+pub const MAX_WRONG_CODES: u8 = 10;
+
+/// The access code of [`Server::require_code`] and the wrong codes heard so far.
+struct Access {
+    code: String,
+    wrong: u8,
+}
+
+/// Whether a request carries the access code, a wrong one, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Credential {
+    Right,
+    Wrong,
+    Missing,
+}
+
+/// Compares in a time that does not depend on where the first difference is.
+fn same_secret(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
+/// The value of the cookie `name` in a `Cookie` header.
+fn cookie_value<'a>(header: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    header.split(|byte| *byte == b';').find_map(|pair| {
+        let pair = pair.trim_ascii();
+        let (key, value) = pair.split_at(pair.iter().position(|byte| *byte == b'=')?);
+        (key == name.as_bytes()).then(|| &value[1..])
+    })
 }
 
 /// The last component of a web path.
@@ -385,7 +420,71 @@ impl<H: Host> Server<H> {
             deleted: Vec::new(),
             allowed_origins: None,
             allowed_hosts: None,
+            access: None,
         }
+    }
+
+    /// Answers only requests that carry `code`: in the cookie the page sets, in the
+    /// `X-Paperust-Code` header, or as `/?code=` (which sets the cookie). The page itself is
+    /// served without it and asks for the code. After [`MAX_WRONG_CODES`] wrong codes every
+    /// request is refused until a new server starts.
+    pub fn require_code(&mut self, code: &str) {
+        self.access = Some(Access { code: code.to_string(), wrong: 0 });
+    }
+
+    fn credential(&self, request: &Request) -> Credential {
+        let Some(access) = &self.access else { return Credential::Right };
+        if access.wrong >= MAX_WRONG_CODES {
+            return Credential::Wrong;
+        }
+        let from_page = request.cookie.as_deref().and_then(|cookie| cookie_value(cookie, ACCESS_COOKIE));
+        let presented = request.access_code.as_deref().or(from_page).map(<[u8]>::trim_ascii);
+        match presented {
+            None => Credential::Missing,
+            // Codes are shown in upper case; typed ones may not be.
+            Some(code) if same_secret(&code.to_ascii_uppercase(), access.code.as_bytes()) => Credential::Right,
+            Some(_) => Credential::Wrong,
+        }
+    }
+
+    /// Counts a wrong code; the answer for a request without the right one. It also drops the
+    /// page's cookie, so that a code of an earlier visit left in the browser counts once, not
+    /// on every request.
+    fn refuse(&mut self, credential: Credential) -> Response {
+        let Some(access) = &mut self.access else { return Response::text(403, "Forbidden") };
+        if credential == Credential::Wrong && access.wrong < MAX_WRONG_CODES {
+            access.wrong += 1;
+        }
+        let mut response = if access.wrong >= MAX_WRONG_CODES {
+            Response::text(403, "Too many wrong access codes: start the file transfer on the reader again")
+        } else if credential == Credential::Wrong {
+            Response::text(401, "Wrong access code")
+        } else {
+            Response::text(401, "Access code required")
+        };
+        response.headers.push(("Set-Cookie", format!("{ACCESS_COOKIE}=; Path=/; Max-Age=0")));
+        response
+    }
+
+    /// `/?code=`: checks the code typed on the page, keeps it in a cookie and goes back to the
+    /// page; a wrong one goes back to the page without it, which then asks again or, once the
+    /// server refuses everything, says so.
+    fn sign_in(&mut self, code: &[u8]) -> Response {
+        let mut request = Request::new(Method::Get, "/");
+        request.access_code = Some(code.to_vec());
+        let credential = self.credential(&request);
+        let mut headers = vec![("Location", "/".to_string())];
+        if credential == Credential::Right {
+            let code = self.access.as_ref().map_or("", |access| access.code.as_str());
+            headers.push(("Set-Cookie", format!("{ACCESS_COOKIE}={code}; Path=/; HttpOnly; SameSite=Strict")));
+        } else {
+            let refused = self.refuse(credential);
+            if refused.status != 403 {
+                headers[0].1 = "/?wrong".to_string();
+            }
+            headers.extend(refused.headers);
+        }
+        Response { status: 303, content_type: "text/plain", headers, body: Body::Bytes(Vec::new()) }
     }
 
     /// Refuses requests a browser sends from pages of other origins (an `Origin` header not in
@@ -836,13 +935,25 @@ impl<H: Host> UploadSink for Server<H> {
 
 impl<H: Host> Handler for Server<H> {
     fn takes_upload(&self, request: &Request) -> bool {
-        self.host_allowed(request) && upload_kind(request).is_some()
+        self.host_allowed(request) && self.credential(request) == Credential::Right && upload_kind(request).is_some()
     }
 
     fn handle(&mut self, request: &Request) -> Response {
         if !self.host_allowed(request) {
             return Response::text(403, "Forbidden");
         }
-        self.route(request)
+        // The page asks for the code itself; everything else needs it.
+        if request.method == Method::Get && request.path == "/" {
+            if self.access.is_some()
+                && let Some(code) = request.arg("code")
+            {
+                return self.sign_in(code);
+            }
+            return self.route(request);
+        }
+        match self.credential(request) {
+            Credential::Right => self.route(request),
+            refused => self.refuse(refused),
+        }
     }
 }

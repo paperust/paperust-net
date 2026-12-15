@@ -176,6 +176,18 @@
   </div>
 </div>
 
+<!-- Access code: the reader shows it on the file transfer screen -->
+<div class="overlay" id="codeModal">
+  <div class="modal">
+    <h3>Access code</h3>
+    <label id="codeHint">Type the code shown on the reader's screen</label>
+    <form onsubmit="signIn();return false">
+      <input type="text" id="codeInput" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="16">
+      <button class="btn btn-accent" type="submit">Open</button>
+    </form>
+  </div>
+</div>
+
 <!-- Upload Modal -->
 <div class="overlay" id="uploadModal">
   <div class="modal">
@@ -751,12 +763,33 @@ function doFirmwareDelete(){
   fetch('/api/firmware-delete',{method:'POST'}).then(function(r){if(r.ok){loadFirmware()}else{r.text().then(function(t){alert('Error: '+t)})}}).catch(function(err){alert('Error: '+err)});
 }
 
-// --- Init ---
-fetch('/api/status').then(function(r){return r.json()}).then(function(d){
-  document.getElementById('hdr-version').textContent='v'+(d.version||'?');
-}).catch(function(){});
+// --- Access code ---
+function showCodeForm(hint){
+  if(hint)document.getElementById('codeHint').textContent=hint;
+  document.getElementById('codeModal').classList.add('open');
+  document.getElementById('codeInput').focus();
+}
+function signIn(){
+  var code=document.getElementById('codeInput').value.trim();
+  if(code)location.href='/?code='+encodeURIComponent(code);
+}
 
-loadTabData('books');
+// --- Init ---
+fetch('/api/status').then(function(r){
+  if(r.status===401){
+    showCodeForm(location.search==='?wrong'?'Wrong code. Type the code shown on the reader\'s screen':null);
+    return null;
+  }
+  if(r.status===403){
+    r.text().then(function(t){showCodeForm(t)});
+    return null;
+  }
+  if(location.search)history.replaceState(null,'','/');
+  loadTabData('books');
+  return r.json();
+}).then(function(d){
+  if(d)document.getElementById('hdr-version').textContent='v'+(d.version||'?');
+}).catch(function(){});
 </script>
 </body>
 </html>

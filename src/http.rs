@@ -70,11 +70,24 @@ pub struct Request {
     pub if_none_match: Option<Vec<u8>>,
     pub origin: Option<Vec<u8>>,
     pub host: Option<Vec<u8>>,
+    /// The `Cookie` header.
+    pub cookie: Option<Vec<u8>>,
+    /// The `X-Paperust-Code` header: the access code, for clients other than the page.
+    pub access_code: Option<Vec<u8>>,
 }
 
 impl Request {
     pub fn new(method: Method, path: &str) -> Self {
-        Self { method, path: path.to_string(), args: Vec::new(), if_none_match: None, origin: None, host: None }
+        Self {
+            method,
+            path: path.to_string(),
+            args: Vec::new(),
+            if_none_match: None,
+            origin: None,
+            host: None,
+            cookie: None,
+            access_code: None,
+        }
     }
 
     /// `arg(name)`: the first argument of that name.
@@ -151,8 +164,10 @@ pub trait Handler: UploadSink {
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        303 => "See Other",
         304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         408 => "Request Timeout",
@@ -408,6 +423,8 @@ fn read_request<C: Connection, H: Handler>(input: &mut Input<'_, C>, handler: &m
         if_none_match: None,
         origin: None,
         host: None,
+        cookie: None,
+        access_code: None,
     };
     let mut url_encoded = false;
     let mut boundary = None;
@@ -443,6 +460,10 @@ fn read_request<C: Connection, H: Handler>(input: &mut Input<'_, C>, handler: &m
             request.origin = Some(value.to_vec());
         } else if let Some(value) = header_value(&line, "Host") {
             request.host = Some(value.to_vec());
+        } else if let Some(value) = header_value(&line, "Cookie") {
+            request.cookie = Some(value.to_vec());
+        } else if let Some(value) = header_value(&line, "X-Paperust-Code") {
+            request.access_code = Some(value.to_vec());
         }
     }
     if method == Method::Post {
