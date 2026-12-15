@@ -4,11 +4,11 @@ use std::io;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use paperust_net::http::{Connection, serve};
-use paperust_net::server::{Host, Server, Status};
+use paperust_net::http::{Connection, Handler, Request, Response, UploadSink, serve};
 
-// A request from the network to the web server over a scratch card: the bytes arrive at once,
-// then the peer closes, so no limit waits.
+// A request from the network to the HTTP core: the bytes arrive at once, then the peer closes,
+// so no limit waits. The handler takes every upload and answers every request, so the request
+// line, the headers, the query and the multipart forms are all parsed.
 struct Peer<'a> {
     data: &'a [u8],
 }
@@ -26,17 +26,33 @@ impl Connection for Peer<'_> {
     }
 }
 
-struct Device;
+#[derive(Default)]
+struct Sink {
+    received: usize,
+}
 
-impl Host for Device {
-    fn status(&self) -> Status {
-        Status::default()
+impl UploadSink for Sink {
+    fn start(&mut self, _request: &Request, _file_name: &[u8]) {}
+
+    fn write(&mut self, data: &[u8]) {
+        self.received += data.len();
+    }
+
+    fn end(&mut self) {}
+
+    fn abort(&mut self) {}
+}
+
+impl Handler for Sink {
+    fn takes_upload(&self, _request: &Request) -> bool {
+        true
+    }
+
+    fn handle(&mut self, request: &Request) -> Response {
+        Response::text(200, format!("{:?} {}", request.method, self.received))
     }
 }
 
 fuzz_target!(|data: &[u8]| {
-    let card = std::env::temp_dir().join(format!("paperust-fuzz-http-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&card);
-    let mut server = Server::new(&card, Device);
-    serve(&mut Peer { data }, &mut server);
+    serve(&mut Peer { data }, &mut Sink::default());
 });

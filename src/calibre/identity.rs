@@ -22,7 +22,7 @@ const VERSION: &str = "1";
 const MAX_FILE_BYTES: u64 = 1024;
 
 fn path(card: &Path) -> PathBuf {
-    card.join(crate::server::DATA_DIR).join(FILE)
+    card.join(crate::card::DATA_DIR).join(FILE)
 }
 
 /// A version 4 uuid as [`gen_uuid`] writes it: lowercase hex in groups of 8-4-4-4-12, the
