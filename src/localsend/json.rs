@@ -271,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn files_are_read_as_the_cpp_filter_reads_them() {
+    fn file_entries_are_read_leniently() {
         let body = br#"{"info":{"alias":"Phone","x":[1,2.5e3,{"y":null}]},
             "files":{"k1":{"id":"a","fileName":"b\u00e9k.txt","size":5,"preview":"..."},
                      "k2":{"fileName":"\ud83d\ude00.md","size":-3},

@@ -376,8 +376,8 @@ fn a_password_error_message_ends_the_session() {
 
 #[test]
 fn noop_replies_only_to_empty_payload() {
-    // `{}` and `{ }` are keep-alives; any payload (and C's quirk: no payload at all, where
-    // the `]` is read) means wait_for_response=False.
+    // `{}` and `{ }` are keep-alives; any payload, and no payload at all, means
+    // wait_for_response=False.
     let mut s = session(script(&["[12, {}]", "[12, { }]", r#"[12, {"count": 3}]"#, r#"[12, {"priKey": 7}]"#, "[12]"]));
     assert!(run(&mut s, 5).iter().all(Result::is_ok));
     assert_eq!(out(&s), [OK_EMPTY, OK_EMPTY].concat());
@@ -870,18 +870,20 @@ fn send_msg_limits() {
 // ---------------------------------------------------------------------------------------
 
 #[test]
-fn decode_string_quirks() {
+fn decode_string_escapes() {
     assert_eq!(json::decode_string(br#"a\"b\\c\/d\b\f\n\r\t"#, 64), b"a\"b\\c/d\x08\x0c\n\r\t");
-    // A malformed \u copies "\u" and then the u again: the C pointer stays on it.
-    assert_eq!(json::decode_string(br"\uZZZZ", 64), br"\uuZZZZ");
-    assert_eq!(json::decode_string(br"a\u12", 64), br"a\uu12");
+    // A malformed \u is kept as it is.
+    assert_eq!(json::decode_string(br"\uZZZZ", 64), br"\uZZZZ");
+    assert_eq!(json::decode_string(br"a\u12", 64), br"a\u12");
+    assert_eq!(json::decode_string(br"a\u12", 3), br"a\");
     // Unknown escapes keep the backslash; a trailing backslash is literal.
     assert_eq!(json::decode_string(br"\q", 64), br"\q");
     assert_eq!(json::decode_string(br"a\", 64), br"a\");
-    // A lone high surrogate is encoded as it is (CESU-like), a pair as one character.
-    assert_eq!(json::decode_string(br"\ud83d", 64), [0xED, 0xA0, 0xBD]);
+    // A surrogate pair is one character; a lone surrogate is U+FFFD.
+    assert_eq!(json::decode_string(br"\ud83d", 64), "\u{FFFD}".as_bytes());
+    assert_eq!(json::decode_string(br"\ude00", 64), "\u{FFFD}".as_bytes());
     assert_eq!(json::decode_string(br"\ud83d\ude00", 64), "😀".as_bytes());
-    assert_eq!(json::decode_string(br"\ud83d\u0041", 64), [0xED, 0xA0, 0xBD, b'A']);
+    assert_eq!(json::decode_string(br"\ud83d\u0041", 64), "\u{FFFD}A".as_bytes());
     // The cap keeps cap - 1 bytes; a character that does not fit whole is dropped.
     assert_eq!(json::decode_string(b"abcdef", 4), b"abc");
     assert_eq!(json::decode_string(br"ab\u00e9", 4), b"ab");

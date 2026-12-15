@@ -5,9 +5,10 @@
 //! thread of its own with a stop flag; the main loop polls [`Link::poll`] for [`Update`]s and
 //! drops the [`Link`] to stop it, which waits for the thread (at most [`JOIN_WAIT`]).
 //!
-//! A printed page is what C++ makes of it: scaled to the screen, dithered to one bit, and
-//! stored as a 1-bit BMP `print-NNNNNN.bmp` in the printouts folder, written to a temporary
-//! file and renamed into place when the service accepts the whole job.
+//! Every page of a job (up to [`MAX_PAGES`]) is scaled to the screen, dithered to one bit, and
+//! stored as a 1-bit BMP `print-NNNNNN.bmp` in the printouts folder: written to a temporary
+//! file when the page is complete and renamed into place when the service accepts the whole
+//! job.
 //!
 //! Everything from the network is hostile. The core bounds lines, headers, bodies and pages;
 //! the socket here bounds time: a read gets nothing for 2.5 s, or the connection reaches 120 s
@@ -26,7 +27,7 @@ use super::http::HttpConnection;
 use super::scaler::ScaledPageSink;
 use super::service::{Service, ServiceConfig};
 use super::transport::Transport;
-use crate::card::{Card, FreeSpace};
+use crate::card::{Card, FreeSpace, Incoming};
 use crate::mdns::{self, Advertiser, Responder, ServiceInfo};
 use crate::worker::{self, Updates, Worker};
 
@@ -54,11 +55,14 @@ const IDLE_TICK: Duration = Duration::from_millis(20);
 const ANNOUNCE_AGAIN: Duration = Duration::from_secs(1);
 /// Names tried for a printout (`allocatePrintName(..., 64, ...)`).
 const NAME_ATTEMPTS: u32 = 64;
+/// Pages printed of one job; the rest are drained unprinted. A bound on the files one job
+/// leaves on the card.
+pub const MAX_PAGES: u32 = 100;
 /// Entries of the printouts folder read for the next sequence number.
 const MAX_SCANNED: usize = 4096;
 /// The stack of the printer thread; the core's buffers are on the heap.
 const STACK_SIZE: usize = 24 * 1024;
-/// The largest page row, in bytes, a BMP of the C++ writer may have (`rowPadded > 128`).
+/// The largest page row, in bytes, a printout may have (`rowPadded > 128`): 1024 pixels.
 const MAX_BMP_ROW: usize = 128;
 
 /// The DNS-SD TXT record of the C++ printer, after `UUID`'s place is filled.
@@ -156,7 +160,8 @@ pub enum Update {
     Ready,
     /// A page is coming.
     Printing,
-    /// The page was stored at `path`, from the card's root (`/printouts/print-000001.bmp`).
+    /// A page was stored at `path`, from the card's root (`/printouts/print-000001.bmp`); a job
+    /// of several pages reports each.
     Printed { path: String },
     /// The job did not print: refused, broken, or no room or name on the card.
     PrintFailed,
@@ -284,7 +289,15 @@ fn bmp(bits: &[u8], width: i32, height: i32) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The page consumer: rows into a page of its own, stored when the job is accepted.
+/// A complete page of the job being received, in a temporary file until the job is accepted.
+struct StagedPage {
+    incoming: Incoming,
+    path: String,
+    sequence: u32,
+}
+
+/// The page consumer: rows into a page of its own; each complete page goes to a temporary file,
+/// and the files take their places when the job is accepted.
 struct PrinterSink {
     card: Card,
     folder: String,
@@ -292,8 +305,10 @@ struct PrinterSink {
     height: i32,
     row_bytes: usize,
     page: Vec<u8>,
-    /// A complete page waits for the job's acceptance.
-    complete: bool,
+    /// The complete pages of the job, waiting for its acceptance.
+    staged: Vec<StagedPage>,
+    /// A complete page of the job could not be staged: the job prints nothing.
+    unstored: bool,
     next_sequence: u32,
     updates: Updates<Update>,
 }
@@ -310,7 +325,8 @@ impl PrinterSink {
             height,
             row_bytes,
             page: vec![0; row_bytes * rows],
-            complete: false,
+            staged: Vec::new(),
+            unstored: false,
             next_sequence,
             updates,
         }
@@ -328,34 +344,46 @@ impl PrinterSink {
         greatest.map_or(0, |greatest| greatest.saturating_add(1))
     }
 
-    /// Stores the page as the next free `print-NNNNNN.bmp` (`savePrintout`); its card path.
-    fn store(&mut self) -> Option<String> {
+    /// Writes the page to a temporary file for the next free `print-NNNNNN.bmp` after the pages
+    /// staged before it (`savePrintout`).
+    fn stage(&self) -> Option<StagedPage> {
         let image = bmp(&self.page, self.width, self.height)?;
         if !self.card.fits(image.len() as u64) {
             return None;
         }
         let folder = self.folder.trim_end_matches('/');
         std::fs::create_dir_all(self.card.resolve(folder.as_bytes()).ok()?).ok()?;
-        let mut sequence = self.next_sequence;
+        let mut sequence = match self.staged.last() {
+            Some(page) => page.sequence.checked_add(1)?,
+            None => self.next_sequence,
+        };
         for _ in 0..NAME_ATTEMPTS {
             let path = format!("{folder}/print-{sequence:06}.bmp");
             if !self.card.resolve(path.as_bytes()).ok()?.exists() {
                 let mut incoming = self.card.incoming(path.as_bytes(), "ipp").ok()?;
                 incoming.write_all(&image).ok()?;
-                incoming.commit().ok()?;
-                // The last number has no successor: it stays, and the next page finds it taken.
-                self.next_sequence = sequence.saturating_add(1);
-                return Some(path);
+                return Some(StagedPage { incoming, path, sequence });
             }
             sequence = sequence.checked_add(1)?;
         }
         None
     }
+
+    /// Forgets the job being received, its temporary files with it; whether it had a complete
+    /// page.
+    fn abandon(&mut self) -> bool {
+        let had_page = !self.staged.is_empty() || self.unstored;
+        self.staged.clear();
+        self.unstored = false;
+        had_page
+    }
 }
 
 impl ScaledPageSink for PrinterSink {
-    fn on_scaled_page_begin(&mut self, _page_index: u32, _x: i32, _y: i32, _width: i32, _height: i32) -> bool {
-        self.complete = false;
+    fn on_scaled_page_begin(&mut self, page_index: u32, _x: i32, _y: i32, _width: i32, _height: i32) -> bool {
+        if page_index == 0 {
+            self.abandon();
+        }
         self.page.fill(0);
         // No room for the printout: the job fails before it is read.
         let size = 62 + ((self.row_bytes + 3) & !3) * self.page.len().checked_div(self.row_bytes).unwrap_or(0);
@@ -383,20 +411,38 @@ impl ScaledPageSink for PrinterSink {
     }
 
     fn on_scaled_page_end(&mut self, ok: bool, _page_index: u32) {
-        self.complete = ok;
         if !ok {
+            self.abandon();
             self.updates.send(Update::PrintFailed);
+            return;
+        }
+        if self.unstored {
+            return;
+        }
+        match self.stage() {
+            Some(page) => self.staged.push(page),
+            None => {
+                self.staged.clear();
+                self.unstored = true;
+            }
         }
     }
 
-    /// `onJobAccepted`: the page is kept only now.
+    /// `onJobAccepted`: the pages are kept only now, all of them or none.
     fn on_job_accepted(&mut self) {
-        if !std::mem::take(&mut self.complete) {
+        let staged = std::mem::take(&mut self.staged);
+        if std::mem::take(&mut self.unstored) {
+            self.updates.send(Update::PrintFailed);
             return;
         }
-        match self.store() {
-            Some(path) => self.updates.send(Update::Printed { path }),
-            None => self.updates.send(Update::PrintFailed),
+        for page in staged {
+            if page.incoming.commit().is_err() {
+                self.updates.send(Update::PrintFailed);
+                return;
+            }
+            // The last number has no successor: it stays, and the next page finds it taken.
+            self.next_sequence = page.sequence.saturating_add(1);
+            self.updates.send(Update::Printed { path: page.path });
         }
     }
 }
@@ -460,9 +506,9 @@ impl Printer {
         let jobs = self.service.jobs_completed();
         HttpConnection::new(&mut self.service, self.max_job_bytes).serve(&mut socket, up_time);
         let _ = socket.stream.shutdown(std::net::Shutdown::Both);
-        // A job the service refused after its page was complete did not print.
-        let sink = self.service.consumer_mut();
-        if std::mem::take(&mut sink.complete) && self.service.jobs_completed() == jobs {
+        // A job the service refused after a page was complete did not print.
+        let had_page = self.service.consumer_mut().abandon();
+        if had_page && self.service.jobs_completed() == jobs {
             self.updates.send(Update::PrintFailed);
         }
     }
@@ -508,6 +554,7 @@ impl Link {
             printer_uri: options.printer_uri(port),
             uuid_uri: format!("urn:uuid:{}", options.uuid),
             more_info_url: format!("http://{HOST}.local:{PORT}/"),
+            max_pages: MAX_PAGES,
             ..ServiceConfig::default()
         };
         let max_job_bytes = config.max_job_bytes;
@@ -653,7 +700,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn printout_names_follow_cpp() {
+    fn printout_names_and_the_uuid() {
         assert_eq!(print_sequence("print-000000.bmp"), Some(0));
         assert_eq!(print_sequence("print-4294967295.bmp"), Some(u32::MAX));
         for name in ["print-4294967296.bmp", "print-.bmp", "print-notes.bmp", "print-12.png", "x-1.bmp", "print-+1.bmp"]
@@ -664,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_becomes_the_bmp_of_cpp() {
+    fn a_page_becomes_a_one_bit_bmp() {
         // 10 x 2: the first row black from x = 1, the second white.
         let bits = [0x7F, 0xC0, 0, 0];
         let image = bmp(&bits, 10, 2).unwrap();
@@ -680,6 +727,6 @@ mod tests {
         let mut row = [0u8; 4];
         reader.read_raw_row(&mut row, 0).unwrap();
         assert!(bmp(&bits, 10, 3).is_none(), "rows missing");
-        assert!(bmp(&vec![0; 130 * 2], 1040, 2).is_none(), "wider than C++ writes");
+        assert!(bmp(&vec![0; 130 * 2], 1040, 2).is_none(), "wider than MAX_BMP_ROW");
     }
 }
