@@ -21,7 +21,10 @@ repository run these services when
   into the binary at build time (`build.rs`) and served with an `ETag`. Uploads go to a temporary
   file in the data folder and are renamed into place when complete; deleted paths are reported
   by `Server::take_deleted`. `Server::restrict_origins` and `Server::restrict_hosts` refuse
-  requests from pages of other origins and DNS rebinding.
+  requests from pages of other origins and DNS rebinding. `Server::require_code` answers only
+  requests that carry an access code (the `paperust_code` cookie the page sets after
+  `/?code=`, or the `X-Paperust-Code` header); the page itself loads without it and asks for
+  the code.
 - **Calibre** wireless device client (`calibre`): UDP discovery, the length-prefixed JSON
   session of Calibre's smart device driver with the SHA-1 password answer, books streamed to
   storage below the books folder and deleted on request, and a device uuid kept on the card.
@@ -48,6 +51,8 @@ the matching code of PapyriX, and file data streams to the card instead of being
   (4 KiB), `MAX_QUERY_ARGS` (256) query arguments, `MAX_POST_ARGS` (32) form fields of at most
   `MAX_POST_ARG_LEN` (16 KiB), multipart boundaries of `MAX_BOUNDARY_LEN` (70), `MAX_LINE_WAIT`
   (5 s) per line and `MAX_HEADER_WAIT` (10 s) for the request line and all headers together.
+- Access code: compared in constant time; after `server::MAX_WRONG_CODES` (10) wrong codes a
+  server refuses every request until a new one starts. Requests without a code do not count.
 - Names and paths (`names`): names of at most `MAX_FILE_NAME_BYTES` (255), paths of at most
   `MAX_FILE_PATH_BYTES` (1023), valid UTF-8, no hidden, `.` or `..` components, backslashes or
   control bytes; `is_safe_web_path` guards every write of every receiver, and `Server` maps any

@@ -460,3 +460,68 @@ fn rebound_names_are_refused() {
     assert!(!root.join("Evil").exists());
     assert_eq!(request(&mut server, b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n").status(), Some(200));
 }
+
+fn head(script: &Script) -> String {
+    let at = script.out.windows(4).position(|window| window == b"\r\n\r\n").unwrap_or(script.out.len());
+    String::from_utf8_lossy(&script.out[..at]).into_owned()
+}
+
+#[test]
+fn the_access_code_guards_everything_but_the_page() {
+    let root = card("access");
+    let mut server = Server::new(&root, Device);
+    server.require_code("ABCD2345");
+    // The page asks for the code itself.
+    assert_eq!(get(&mut server, "/").status(), Some(200));
+    assert_eq!(get(&mut server, "/api/status").status(), Some(401));
+    let mkdir =
+        |code_header: &str| format!("POST /mkdir?name=Made HTTP/1.1\r\nHost: reader\r\n{code_header}\r\n").into_bytes();
+    assert_eq!(request(&mut server, &mkdir("")).status(), Some(401));
+    assert!(!root.join("Made").exists());
+    // An upload without the code is read and dropped, never written.
+    let form = multipart("/upload", &[], Some(("book.epub", b"data")));
+    assert_eq!(request(&mut server, &form).status(), Some(401));
+    assert!(!root.join("book.epub").exists());
+
+    // A script sends the header; the page keeps a cookie; typed codes may be in lower case.
+    assert_eq!(request(&mut server, &mkdir("X-Paperust-Code: ABCD2345\r\n")).status(), Some(200));
+    assert!(root.join("Made").is_dir());
+    let mut status = |cookie: &str| {
+        let text =
+            format!("GET /api/status HTTP/1.1\r\nHost: reader\r\nCookie: theme=dark; paperust_code={cookie}\r\n\r\n");
+        request(&mut server, text.as_bytes()).status()
+    };
+    assert_eq!(status("ABCD2345"), Some(200));
+    assert_eq!(status("abcd2345"), Some(200));
+
+    // `/?code=` sets the cookie and goes back to the page; a wrong one goes back without it.
+    let signed = get(&mut server, "/?code=abcd2345");
+    assert_eq!(signed.status(), Some(303));
+    assert!(head(&signed).contains("Set-Cookie: paperust_code=ABCD2345; Path=/; HttpOnly; SameSite=Strict"));
+    let wrong = get(&mut server, "/?code=WRONG");
+    assert_eq!(wrong.status(), Some(303));
+    assert!(head(&wrong).contains("Location: /?wrong"));
+    assert!(head(&wrong).contains("Set-Cookie: paperust_code=; Path=/; Max-Age=0"), "a wrong code drops the cookie");
+}
+
+#[test]
+fn too_many_wrong_codes_lock_the_server() {
+    let root = card("access-lock");
+    let mut server = Server::new(&root, Device);
+    server.require_code("ABCD2345");
+    // Requests without a code are not guesses.
+    for _ in 0..20 {
+        assert_eq!(get(&mut server, "/api/status").status(), Some(401));
+    }
+    for guess in 1..paperust_net::server::MAX_WRONG_CODES {
+        let text = format!("GET /api/status HTTP/1.1\r\nX-Paperust-Code: GUESS{guess}\r\n\r\n");
+        assert_eq!(request(&mut server, text.as_bytes()).status(), Some(401));
+    }
+    let last = get(&mut server, "/?code=LAST");
+    assert_eq!(last.status(), Some(303));
+    assert!(head(&last).contains("Location: /\r\n"), "back to the page, which shows the refusal");
+    // Now even the right code is refused, until a new server starts.
+    let right = b"GET /api/status HTTP/1.1\r\nX-Paperust-Code: ABCD2345\r\n\r\n";
+    assert_eq!(request(&mut server, right).status(), Some(403));
+    assert_eq!(get(&mut server, "/").status(), Some(200), "the page still loads and shows the refusal");
+}
