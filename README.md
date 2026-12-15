@@ -137,9 +137,9 @@ CI (`.github/workflows/check.yaml`) checks out every library repository and the 
 folder of the paperust repository next to this one (with `SIBLINGS_TOKEN`), installs the shared
 configuration and runs `nix develop -c just check`.
 
-## Test data and oracles
+## Test data
 
-The crate has no goldens and no C++ oracle of its own. Its tests follow the C++ unit tests of
+The crate has no goldens. Its tests follow the C++ unit tests of
 PapyriX, one Rust test per C++ block, with the C++ expectation messages:
 
 | C++ tests | Rust tests |
