@@ -141,8 +141,9 @@ fn jobs_are_printed_to_printouts() {
     assert_eq!(post(port, &print_job(2, "image/urf", &urf_page(8, 8)), true), Some((200, proto::STATUS_OK)));
     let updates = updates_until(&mut link, |updates| printed(updates) == 2);
     assert!(updates.contains(&Update::Printing));
-    assert!(updates.contains(&Update::Printed { path: "/printouts/print-000042.bmp".into() }), "{updates:?}");
-    assert!(updates.contains(&Update::Printed { path: "/printouts/print-000043.bmp".into() }));
+    let printed_paths = |path: &str| Update::Printed { paths: vec![path.into()] };
+    assert!(updates.contains(&printed_paths("/printouts/print-000042.bmp")), "{updates:?}");
+    assert!(updates.contains(&printed_paths("/printouts/print-000043.bmp")));
     assert_eq!(std::fs::read(root.join("printouts/print-000041.bmp")).unwrap(), b"earlier");
 
     // The page as it is stored: 1-bit, the screen's size, black where the job was.
@@ -176,18 +177,12 @@ fn a_job_of_several_pages_prints_every_page() {
     let root = card("pages");
     let mut link = Link::start(options(&root)).unwrap();
     let port = link.port();
-    // A black page, then two white ones: one printout each, in order.
+    // A black page, then two white ones: one printout each, in order, told in one update.
     let doc = urf_pages(&[(16, 8, 0), (16, 8, 255), (16, 8, 255)]);
     assert_eq!(post(port, &print_job(1, "image/urf", &doc), false).map(|(_, ipp)| ipp), Some(proto::STATUS_OK));
-    let updates = updates_until(&mut link, |updates| printed(updates) == 3);
-    let paths: Vec<_> = updates
-        .iter()
-        .filter_map(|update| match update {
-            Update::Printed { path } => Some(path.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(paths, ["/printouts/print-000000.bmp", "/printouts/print-000001.bmp", "/printouts/print-000002.bmp"]);
+    let updates = updates_until(&mut link, |updates| printed(updates) == 1);
+    let paths = ["/printouts/print-000000.bmp", "/printouts/print-000001.bmp", "/printouts/print-000002.bmp"];
+    assert!(updates.contains(&Update::Printed { paths: paths.map(String::from).to_vec() }), "{updates:?}");
     drop(link);
     let mut names: Vec<_> =
         std::fs::read_dir(root.join("printouts")).unwrap().map(|entry| entry.unwrap().file_name()).collect();

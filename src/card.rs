@@ -237,28 +237,83 @@ impl Card {
     /// Starts receiving the file of the card path `path`, a temporary file named after
     /// `kind`: the folder of `path` must exist, and `path` must not be a folder.
     pub fn incoming(&self, path: &[u8], kind: &str) -> io::Result<Incoming> {
+        let target = self.target(path)?;
+        let (file, temporary) = self.temporary(kind)?;
+        // `resolve` accepted only UTF-8.
+        let path = String::from_utf8_lossy(path).into_owned();
+        Ok(Incoming { file: Some(file), temporary, target, root: self.root.clone(), path })
+    }
+
+    /// Writes `data` whole to a new temporary file named after `kind`, synced and closed, to
+    /// take its place later ([`Staged::place`]).
+    pub fn stage(&self, data: &[u8], kind: &str) -> io::Result<Staged> {
+        let (mut file, temporary) = self.temporary(kind)?;
+        // From here on, an error removes the temporary file with `staged`.
+        let staged = Staged { temporary };
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        Ok(staged)
+    }
+
+    /// The file of the card path `path` as the target of a receive: not a folder.
+    fn target(&self, path: &[u8]) -> io::Result<PathBuf> {
         let target = self.resolve(path)?;
         if target.exists() && !target.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        Ok(target)
+    }
+
+    /// A new temporary file in the data folder, named after `kind`.
+    fn temporary(&self, kind: &str) -> io::Result<(File, PathBuf)> {
         let data_dir = self.root.join(DATA_DIR);
         std::fs::create_dir_all(&data_dir)?;
-        // `resolve` accepted only UTF-8.
-        let path = String::from_utf8_lossy(path).into_owned();
         // Sixteen names, as in C++.
         for _ in 0..16 {
             let id = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
             let temporary = data_dir.join(format!(".{kind}-{id:08x}.tmp"));
             match File::options().write(true).create_new(true).open(&temporary) {
-                Ok(file) => {
-                    let root = self.root.clone();
-                    return Ok(Incoming { file: Some(file), temporary, target, root, path });
-                }
+                Ok(file) => return Ok((file, temporary)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
         Err(io::ErrorKind::AlreadyExists.into())
+    }
+}
+
+/// Removes the picture the image cache made of an earlier copy of the card path `path`: it is
+/// stale, as after an upload over the web. The cache is hidden, so it is no path `resolve`
+/// takes; it only differs from the checked path in its last part.
+fn forget_cached_picture(root: &Path, path: &str) {
+    let cache = image_cache_path(path);
+    let _ = std::fs::remove_file(root.join(cache.trim_start_matches('/')));
+}
+
+/// A file written whole and closed in the data folder, waiting for its place. Unlike an
+/// [`Incoming`] it holds no open file, so many can wait at once (the device's FAT opens only a
+/// few files at a time). Dropped without [`Staged::place`], it is removed.
+#[derive(Debug)]
+pub struct Staged {
+    temporary: PathBuf,
+}
+
+impl Staged {
+    /// Takes the place of the card path `path` as [`Incoming::commit`] does; `path` must not
+    /// be a folder. On failure the temporary file stays with `self`.
+    pub fn place(&self, card: &Card, path: &[u8]) -> io::Result<()> {
+        let target = card.target(path)?;
+        put_in_place(card.root(), &self.temporary, &target)?;
+        forget_cached_picture(card.root(), &String::from_utf8_lossy(path));
+        Ok(())
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        // Placed or not, the temporary file has no use any more.
+        let _ = std::fs::remove_file(&self.temporary);
     }
 }
 
@@ -278,11 +333,7 @@ impl Incoming {
         file.sync_all()?;
         drop(file);
         put_in_place(&self.root, &self.temporary, &self.target)?;
-        // A picture made of an earlier copy is stale, as after an upload over the web. The
-        // cache is hidden, so it is no path `resolve` takes; it only differs from the checked
-        // path in its last part.
-        let cache = image_cache_path(&self.path);
-        let _ = std::fs::remove_file(self.root.join(cache.trim_start_matches('/')));
+        forget_cached_picture(&self.root, &self.path);
         Ok(())
     }
 }
