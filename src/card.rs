@@ -8,14 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::names::is_safe_web_path;
+use crate::names::{is_safe_web_path, is_valid_utf8};
 
 /// The folder of the reader's own files, relative to the card (`PAPYRIX_DIR`): temporary files
 /// of a receive and the notes of [`sweep`] live there.
 pub const DATA_DIR: &str = ".config/paperust";
-/// Where an uploaded translation goes (`LOCALE_PATH`): the one file of the data folder that a
-/// replacement may target.
-pub const LOCALE_PATH: &str = "/.config/paperust/locale.txt";
 
 /// Room left free on the card whatever a sender offers: the reader's own files still fit.
 pub const FREE_RESERVE: u64 = 16 * 1024 * 1024;
@@ -87,18 +84,17 @@ pub fn note_place(root: &Path, backup: &Path, target: &Path) -> io::Result<()> {
     note.sync_all()
 }
 
-/// Files of the reader's data folder that a replacement may target (the web server's locale
-/// upload): the only notes [`sweep`] follows into the data folder, which `Card::resolve`
-/// refuses as hidden.
-const DATA_FILES: [&str; 1] = [LOCALE_PATH];
-
-/// The place a note names: a card path [`Card::resolve`] takes, or one of [`DATA_FILES`].
+/// The place a note names: a card path [`Card::resolve`] takes, or a place inside the data
+/// folder (which `resolve` refuses as hidden) whose path from there is as safe: the reader's own
+/// files that a replacement may target, such as the fonts the web server takes. Only the
+/// reader writes notes, and only into the data folder.
 fn noted_place(card: &Card, note: &[u8]) -> Option<PathBuf> {
     if let Ok(place) = card.resolve(note) {
         return Some(place);
     }
-    let known = DATA_FILES.iter().find(|file| file.as_bytes() == note)?;
-    Some(card.root().join(known.trim_start_matches('/')))
+    let inside = note.strip_prefix(b"/")?.strip_prefix(DATA_DIR.as_bytes())?;
+    (inside.len() > 1 && is_safe_web_path(inside) && is_valid_utf8(inside))
+        .then(|| card.root().join(DATA_DIR).join(String::from_utf8_lossy(&inside[1..]).as_ref()))
 }
 
 /// The backup is gone or not needed any more: its note goes too.
@@ -425,6 +421,9 @@ mod tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A file of the data folder that a replacement may target, as a reader's web upload does.
+    const LOCALE: &str = "/.config/paperust/locale.txt";
+
     #[test]
     fn a_stale_backup_is_kept_apart_and_swept_at_start() {
         let root = std::env::temp_dir().join(format!("paperust-card-sweep-{}", std::process::id()));
@@ -459,16 +458,30 @@ mod tests {
         std::fs::write(data.join(".localsend-0000000a-12345678.bak.path"), "/x.txt").unwrap();
         // Power lost before anything moved: a stray note.
         std::fs::write(data.join(".upload-00000003.bak.path"), "/x.txt").unwrap();
-        // The locale file of the data folder, which `resolve` refuses: restored.
+        // Files of the data folder, which `resolve` refuses: restored.
         std::fs::write(data.join(".upload-00000006.bak"), "old locale").unwrap();
-        std::fs::write(data.join(".upload-00000006.bak.path"), LOCALE_PATH).unwrap();
+        std::fs::write(data.join(".upload-00000006.bak.path"), LOCALE).unwrap();
+        std::fs::create_dir_all(data.join("fonts/Serif")).unwrap();
+        std::fs::write(data.join(".upload-00000008.bak"), "old font").unwrap();
+        std::fs::write(data.join(".upload-00000008.bak.path"), "/.config/paperust/fonts/Serif/regular.epdfont")
+            .unwrap();
         // No note, or a note of a place off limits: left alone.
         std::fs::write(data.join(".upload-00000004.bak"), "unknown").unwrap();
-        std::fs::write(data.join(".upload-00000005.bak"), "hostile").unwrap();
-        std::fs::write(data.join(".upload-00000005.bak.path"), "/../../etc/passwd").unwrap();
+        for (id, hostile) in [
+            (5, "/../../etc/passwd"),
+            (9, "/.config/paperust/../../etc/passwd"),
+            (10, "/.config/paperust/.upload-00000004.bak"),
+            (11, "/.config/paperust"),
+            (12, "/.config/paperust/"),
+            (13, "/.config/paperustx/a.txt"),
+        ] {
+            std::fs::write(data.join(format!(".upload-{id:08x}.bak")), "hostile").unwrap();
+            std::fs::write(data.join(format!(".upload-{id:08x}.bak.path")), hostile).unwrap();
+        }
 
-        assert_eq!(sweep(&root), Swept { removed: 3, restored: 2 });
+        assert_eq!(sweep(&root), Swept { removed: 3, restored: 3 });
         assert_eq!(std::fs::read(data.join("locale.txt")).unwrap(), b"old locale");
+        assert_eq!(std::fs::read(data.join("fonts/Serif/regular.epdfont")).unwrap(), b"old font");
         assert_eq!(std::fs::read(root.join("books/a.epub")).unwrap(), b"old book");
         assert_eq!(std::fs::read(root.join("x.txt")).unwrap(), b"newest");
         let mut left: Vec<String> =
@@ -482,14 +495,25 @@ mod tests {
                 ".upload-00000004.bak",
                 ".upload-00000005.bak",
                 ".upload-00000005.bak.path",
+                ".upload-00000009.bak",
+                ".upload-00000009.bak.path",
+                ".upload-0000000a.bak",
+                ".upload-0000000a.bak.path",
+                ".upload-0000000b.bak",
+                ".upload-0000000b.bak.path",
+                ".upload-0000000c.bak",
+                ".upload-0000000c.bak.path",
+                ".upload-0000000d.bak",
+                ".upload-0000000d.bak.path",
                 ".upload-dir.tmp",
+                "fonts",
                 "locale.txt",
                 "settings.txt"
             ]
         );
         // A locale backup whose place has the new file: removed with its note.
         std::fs::write(data.join(".upload-00000007.bak"), "older locale").unwrap();
-        std::fs::write(data.join(".upload-00000007.bak.path"), LOCALE_PATH).unwrap();
+        std::fs::write(data.join(".upload-00000007.bak.path"), LOCALE).unwrap();
         assert_eq!(sweep(&root), Swept { removed: 1, restored: 0 });
         assert_eq!(std::fs::read(data.join("locale.txt")).unwrap(), b"old locale");
         assert!(!data.join(".upload-00000007.bak.path").exists());

@@ -22,7 +22,8 @@ web file manager on top of the HTTP core is
   sender gives, and `card::Card`, which receives a file into a temporary file in the reader's
   data folder (`card::DATA_DIR`) and renames it into place when complete. `card::note_place` and
   `card::forget_place` record a replacement in progress, and `card::sweep` clears temporary files
-  and puts back a file moved aside by a power loss.
+  and puts back a file moved aside by a power loss (a card path, or a file of the data folder
+  such as an uploaded font).
 - **Calibre** wireless device client (`calibre`): UDP discovery, the length-prefixed JSON
   session of Calibre's smart device driver with the SHA-1 password answer, books streamed to
   storage below the books folder and deleted on request, and a device uuid kept on the card.
