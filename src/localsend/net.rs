@@ -557,8 +557,15 @@ impl Server {
             true
         };
         let read = if headers.chunked { client.chunked(size, &mut sink) } else { client.body(size, &mut sink) };
-        if !read || written != size || incoming.commit().is_err() {
-            // The temporary file went with `incoming`: a partial file is not a received file.
+        // A partial file is not a received file: drop it before telling the reader, so the
+        // temporary file is gone by the time `Dropped` arrives.
+        let kept = if read && written == size {
+            incoming.commit().is_ok()
+        } else {
+            drop(incoming);
+            false
+        };
+        if !kept {
             self.send(Update::Dropped);
             return client.empty(500);
         }
