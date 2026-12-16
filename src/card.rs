@@ -141,7 +141,8 @@ fn left_over(name: &str, ending: &str) -> bool {
 /// (`.upload-*`, `.calibre-*`, `.localsend-*`, `.ipp-*`), at start before anything receives:
 /// temporary files go; a backup of an earlier copy, left by a power loss between the two
 /// renames of a replacement, goes back to its place if the place is empty and goes if the
-/// new copy took it. A backup without a readable note of a safe place is left as it is.
+/// new copy took it or its folder is gone. A backup without a readable note of a safe place is
+/// left as it is.
 pub fn sweep(root: &Path) -> Swept {
     let mut swept = Swept::default();
     let data_dir = root.join(DATA_DIR);
@@ -164,7 +165,9 @@ pub fn sweep(root: &Path) -> Swept {
             let read =
                 File::open(place_note(&file)).and_then(|note_file| note_file.take(MAX_NOTE).read_to_end(&mut note));
             let Some(place) = read.ok().and_then(|_| noted_place(&card, &note)) else { continue };
-            if place.exists() {
+            // The new file took the place, or the folder of the place is gone (the user removed
+            // it): the backup is not wanted any more, and is not tried again at every start.
+            if place.exists() || !place.parent().is_some_and(Path::is_dir) {
                 swept.removed += usize::from(std::fs::remove_file(&file).is_ok());
             } else if std::fs::rename(&file, &place).is_ok() {
                 swept.restored += 1;
@@ -517,6 +520,16 @@ mod tests {
         assert_eq!(sweep(&root), Swept { removed: 1, restored: 0 });
         assert_eq!(std::fs::read(data.join("locale.txt")).unwrap(), b"old locale");
         assert!(!data.join(".upload-00000007.bak.path").exists());
+        // A backup whose folder is gone (a font family deleted since): removed with its note.
+        std::fs::write(data.join(".upload-0000000e.bak"), "orphan").unwrap();
+        std::fs::write(data.join(".upload-0000000e.bak.path"), "/.config/paperust/fonts/Gone/regular.epdfont").unwrap();
+        std::fs::write(data.join(".calibre-0000000f-0000bbbb.bak"), "orphan book").unwrap();
+        std::fs::write(data.join(".calibre-0000000f-0000bbbb.bak.path"), "/gone/a.epub").unwrap();
+        assert_eq!(sweep(&root), Swept { removed: 2, restored: 0 });
+        for name in [".upload-0000000e.bak", ".calibre-0000000f-0000bbbb.bak"] {
+            assert!(!data.join(name).exists() && !data.join(format!("{name}.path")).exists(), "{name}");
+        }
+        assert!(!data.join("fonts/Gone").exists() && !root.join("gone").exists(), "no folder is made");
         assert_eq!(sweep(&std::env::temp_dir().join("paperust-no-such-card")), Swept::default());
         std::fs::remove_dir_all(&root).unwrap();
     }
