@@ -20,7 +20,10 @@ web file manager on top of the HTTP core is
   multipart uploads streamed to an `UploadSink`; the application implements `http::Handler`.
   `http::read_request` reads a request without answering it, for a server that keeps the
   connection and answers later with `http::write_response` (a long poll); `http::Budgeted`
-  bounds a whole connection by a deadline that grows with the data moved.
+  bounds a whole connection by a deadline that grows with the data moved (writes too, through
+  `Connection::write_within`) and, optionally, the bytes read (`with_read_cap`); a spent
+  budget ends the connection. `Handler::accepts` sees the headers before the body and may
+  refuse the request then, so that no body is read for a client without credentials.
 - **Names and the card** (`names`, `card`): the checks of the names and paths a browser or a
   sender gives, and `card::Card`, which receives a file into a temporary file in the reader's
   data folder (`card::DATA_DIR`) and renames it into place when complete. `card::note_place` and
@@ -164,7 +167,8 @@ in-memory transport and compares the replies byte for byte with what the format 
 client produce. The `*_net.rs` tests run the Calibre, LocalSend, IPP and SNTP runners
 over real sockets on localhost against fake peers (the IPP test also queries the mDNS
 responder, and reads the printouts back with paperust-image). `tests/http.rs` reads requests
-without answering them, answers them later and runs out a connection budget.
+without answering them, answers them later, refuses one before its body, and runs out a
+connection budget (also against a slow client and one that does not read, over real sockets).
 
 ## Fuzzing
 
