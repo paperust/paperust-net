@@ -274,7 +274,9 @@ fn a_budgeted_write_waits_no_longer_than_the_time_left() {
 fn a_client_that_does_not_read_is_dropped_at_the_end_of_the_budget() {
     use std::io::Read;
     let (mut client, server) = half_request(b"");
-    let mut budgeted = Budgeted::new(server, Duration::from_millis(300), 1_000_000);
+    // No time earned per byte: Linux loopback buffers take megabytes, and a byte rate would let
+    // the budget grow while they fill.
+    let mut budgeted = Budgeted::new(server, Duration::from_millis(300), 1 << 40);
     let started = std::time::Instant::now();
     // Far more than the socket buffers hold, while the client reads nothing.
     let written = budgeted.write_all(&vec![0; 64 << 20]);
