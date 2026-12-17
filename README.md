@@ -18,6 +18,9 @@ web file manager on top of the HTTP core is
 - **HTTP server core** (`http`): an HTTP/1.1 server over any byte stream (`http::Connection`,
   implemented for `TcpStream`), one request per connection, with query and form arguments and
   multipart uploads streamed to an `UploadSink`; the application implements `http::Handler`.
+  `http::read_request` reads a request without answering it, for a server that keeps the
+  connection and answers later with `http::write_response` (a long poll); `http::Budgeted`
+  bounds a whole connection by a deadline that grows with the data moved.
 - **Names and the card** (`names`, `card`): the checks of the names and paths a browser or a
   sender gives, and `card::Card`, which receives a file into a temporary file in the reader's
   data folder (`card::DATA_DIR`) and renames it into place when complete. `card::note_place` and
@@ -160,7 +163,8 @@ The Calibre client has no C++ tests: `tests/calibre.rs` replays scripted session
 in-memory transport and compares the replies byte for byte with what the format strings of the C
 client produce. The `*_net.rs` tests run the Calibre, LocalSend, IPP and SNTP runners
 over real sockets on localhost against fake peers (the IPP test also queries the mDNS
-responder, and reads the printouts back with paperust-image).
+responder, and reads the printouts back with paperust-image). `tests/http.rs` reads requests
+without answering them, answers them later and runs out a connection budget.
 
 ## Fuzzing
 

@@ -53,6 +53,60 @@ impl Connection for std::net::TcpStream {
     }
 }
 
+/// A connection with an overall deadline that grows with the data moved: `budget`, plus a
+/// second for each `bytes_per_second` read or written, so that a client trickling bytes cannot
+/// hold a server that serves one connection at a time for long. Writes go out in pieces of 4 KiB,
+/// so one large write cannot stretch past the deadline either.
+#[derive(Debug)]
+pub struct Budgeted<C> {
+    conn: C,
+    started: Instant,
+    transferred: u64,
+    budget: Duration,
+    bytes_per_second: u64,
+}
+
+impl<C: Connection> Budgeted<C> {
+    /// `conn` with `budget` from now, growing by a second per `bytes_per_second` moved (at
+    /// least 1).
+    pub fn new(conn: C, budget: Duration, bytes_per_second: u64) -> Self {
+        Self { conn, started: Instant::now(), transferred: 0, budget, bytes_per_second: bytes_per_second.max(1) }
+    }
+
+    /// The connection back.
+    pub fn into_inner(self) -> C {
+        self.conn
+    }
+
+    /// The time left, `None` once it is spent.
+    pub fn left(&self) -> Option<Duration> {
+        let allowed = self.budget + Duration::from_secs(self.transferred / self.bytes_per_second);
+        allowed.checked_sub(self.started.elapsed()).filter(|left| !left.is_zero())
+    }
+}
+
+impl<C: Connection> Connection for Budgeted<C> {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
+        let Some(left) = self.left() else {
+            return Err(ErrorKind::TimedOut.into());
+        };
+        let read = self.conn.read_within(buf, wait.min(left))?;
+        self.transferred += read as u64;
+        Ok(read)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        for piece in data.chunks(4096) {
+            if self.left().is_none() {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            self.conn.write_all(piece)?;
+            self.transferred += piece.len() as u64;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
@@ -166,14 +220,23 @@ fn reason(status: u16) -> &'static str {
         200 => "OK",
         303 => "See Other",
         304 => "Not Modified",
+        202 => "Accepted",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        413 => "Content Too Large",
         414 => "URI Too Long",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "",
     }
 }
@@ -386,13 +449,22 @@ fn disposition_param(line: &[u8], key: &[u8]) -> Option<Vec<u8>> {
 
 /// Serves one connection: reads a request, lets `handler` answer it and closes.
 pub fn serve<C: Connection, H: Handler>(conn: &mut C, handler: &mut H) {
-    let mut input = Input::new(conn);
-    let Some(request) = read_request(&mut input, handler) else { return };
+    let Some(request) = read_request(conn, handler) else { return };
     let response = handler.handle(&request);
-    let _ = write_response(input.conn, response);
+    let _ = write_response(conn, response);
 }
 
-fn read_request<C: Connection, H: Handler>(input: &mut Input<'_, C>, handler: &mut H) -> Option<Request> {
+/// Reads one request as [`serve`] does, file parts of a multipart form going to `handler` as
+/// they arrive, without answering it: a server that answers later (a long poll) keeps the
+/// connection and calls [`write_response`] when it has the answer. `None` when the request was
+/// malformed or cut off; an error answer has then been sent where [`serve`] sends one. Bytes the
+/// client sent after the request are dropped (one request per connection).
+pub fn read_request<C: Connection, H: Handler>(conn: &mut C, handler: &mut H) -> Option<Request> {
+    let mut input = Input::new(conn);
+    read_from(&mut input, handler)
+}
+
+fn read_from<C: Connection, H: Handler>(input: &mut Input<'_, C>, handler: &mut H) -> Option<Request> {
     let phase = Some((Instant::now(), MAX_HEADER_WAIT));
     let line = match input.line(MAX_LINE_LEN, phase) {
         Line::Ok(line) => line,
