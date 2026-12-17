@@ -138,7 +138,32 @@ fn a_budget_grows_with_the_data_and_runs_out() {
     let mut short = Budgeted::new(Client::new(b""), Duration::from_millis(5), 1_000_000);
     std::thread::sleep(Duration::from_millis(10));
     assert!(short.left().is_none());
-    assert_eq!(short.read_within(&mut buf, Duration::from_secs(1)).unwrap_err().kind(), io::ErrorKind::TimedOut);
-    assert_eq!(short.write_all(b"late").unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let spent = io::ErrorKind::ConnectionAborted;
+    assert_eq!(short.read_within(&mut buf, Duration::from_secs(1)).unwrap_err().kind(), spent);
+    assert_eq!(short.write_all(b"late").unwrap_err().kind(), spent);
     assert!(short.into_inner().output.is_empty());
+}
+
+/// A client that sends half a request and then nothing, over a real socket.
+fn half_request(request: &[u8]) -> (std::net::TcpStream, std::net::TcpStream) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    Write::write_all(&mut client, request).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    (client, server)
+}
+
+#[test]
+fn a_spent_budget_ends_the_reading_of_a_slow_request_at_once() {
+    // Headers that never end, and a body that never comes: with the budget spent the reader
+    // gives up then, not after its own timeouts of 5 and 10 s (spinning meanwhile).
+    for request in [&b"GET / HTTP/1.1\r\nHost: dev\r\n"[..], b"POST /f HTTP/1.1\r\nContent-Length: 1000\r\n\r\nab"] {
+        let (_client, server) = half_request(request);
+        let mut budgeted = Budgeted::new(server, Duration::from_millis(300), 1_000_000);
+        let started = std::time::Instant::now();
+        let _ = read_request(&mut budgeted, &mut Files::default());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
 }

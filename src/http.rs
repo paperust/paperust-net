@@ -56,7 +56,9 @@ impl Connection for std::net::TcpStream {
 /// A connection with an overall deadline that grows with the data moved: `budget`, plus a
 /// second for each `bytes_per_second` read or written, so that a client trickling bytes cannot
 /// hold a server that serves one connection at a time for long. Writes go out in pieces of 4 KiB,
-/// so one large write cannot stretch past the deadline either.
+/// so one large write cannot stretch past the deadline either. Once the time is spent, reads and
+/// writes fail with [`ErrorKind::ConnectionAborted`]: unlike a read that timed out, which the
+/// reader of a request tries again until its own timeouts, the connection is over.
 #[derive(Debug)]
 pub struct Budgeted<C> {
     conn: C,
@@ -85,10 +87,15 @@ impl<C: Connection> Budgeted<C> {
     }
 }
 
+/// The error of a [`Budgeted`] connection whose time is spent.
+fn spent() -> io::Error {
+    io::Error::new(ErrorKind::ConnectionAborted, "the time of the connection is spent")
+}
+
 impl<C: Connection> Connection for Budgeted<C> {
     fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
         let Some(left) = self.left() else {
-            return Err(ErrorKind::TimedOut.into());
+            return Err(spent());
         };
         let read = self.conn.read_within(buf, wait.min(left))?;
         self.transferred += read as u64;
@@ -98,7 +105,7 @@ impl<C: Connection> Connection for Budgeted<C> {
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         for piece in data.chunks(4096) {
             if self.left().is_none() {
-                return Err(ErrorKind::TimedOut.into());
+                return Err(spent());
             }
             self.conn.write_all(piece)?;
             self.transferred += piece.len() as u64;
