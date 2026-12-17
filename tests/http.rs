@@ -1,0 +1,144 @@
+//! The parts of the HTTP core a server that answers later builds on: reading a request without
+//! answering it, writing the answer afterwards, and the connection budget.
+
+use std::io;
+use std::time::Duration;
+
+use paperust_net::http::{
+    Budgeted, Connection, Handler, Method, Request, Response, UploadSink, read_request, write_response,
+};
+
+/// A client that sent `input` and reads what the server writes.
+struct Client {
+    input: Vec<u8>,
+    at: usize,
+    output: Vec<u8>,
+}
+
+impl Client {
+    fn new(input: &[u8]) -> Self {
+        Self { input: input.to_vec(), at: 0, output: Vec::new() }
+    }
+}
+
+impl Connection for Client {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
+        let count = buf.len().min(self.input.len() - self.at).min(7);
+        buf[..count].copy_from_slice(&self.input[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.output.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+/// Keeps the file parts it is given.
+#[derive(Default)]
+struct Files {
+    parts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl UploadSink for Files {
+    fn start(&mut self, _: &Request, file_name: &[u8]) {
+        self.parts.push((file_name.to_vec(), Vec::new()));
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        if let Some((_, data_so_far)) = self.parts.last_mut() {
+            data_so_far.extend_from_slice(data);
+        }
+    }
+
+    fn end(&mut self) {}
+
+    fn abort(&mut self) {}
+}
+
+impl Handler for Files {
+    fn takes_upload(&self, _: &Request) -> bool {
+        true
+    }
+
+    fn handle(&mut self, _: &Request) -> Response {
+        Response::text(500, "not asked")
+    }
+}
+
+#[test]
+fn a_request_is_read_without_an_answer_and_answered_later() {
+    let mut client =
+        Client::new(b"GET /api/frame?after=3&wait=100 HTTP/1.1\r\nHost: dev\r\nX-Paperust-Code: AB\r\n\r\n");
+    let mut files = Files::default();
+    let request = read_request(&mut client, &mut files).expect("a request");
+    assert_eq!(request.method, Method::Get);
+    assert_eq!(request.path, "/api/frame");
+    assert_eq!(request.arg("after"), Some(&b"3"[..]));
+    assert_eq!(request.access_code.as_deref(), Some(&b"AB"[..]));
+    assert!(client.output.is_empty(), "nothing is answered yet");
+
+    write_response(&mut client, Response::new(204, "text/plain", Vec::new())).unwrap();
+    let head = String::from_utf8(client.output).unwrap();
+    assert!(head.starts_with("HTTP/1.1 204 No Content\r\n"), "{head}");
+}
+
+#[test]
+fn a_multipart_upload_reaches_the_sink_while_the_request_is_read() {
+    let body =
+        b"--b\r\nContent-Disposition: form-data; name=\"frame\"; filename=\"f.bin\"\r\n\r\n\x00\x01\xff\r\n--b--\r\n";
+    let head = format!(
+        "POST /api/display?format=raw HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut client = Client::new(&[head.as_bytes(), body].concat());
+    let mut files = Files::default();
+    let request = read_request(&mut client, &mut files).expect("a request");
+    assert_eq!(request.arg("format"), Some(&b"raw"[..]));
+    assert_eq!(files.parts, vec![(b"f.bin".to_vec(), vec![0, 1, 0xff])]);
+}
+
+#[test]
+fn a_malformed_request_is_answered_with_its_error() {
+    let mut client = Client::new(&[b"GET /".repeat(1000).as_slice(), b" HTTP/1.1\r\n\r\n"].concat());
+    assert!(read_request(&mut client, &mut Files::default()).is_none());
+    assert!(String::from_utf8_lossy(&client.output).starts_with("HTTP/1.1 414 URI Too Long"));
+}
+
+#[test]
+fn the_new_reasons_are_named() {
+    for (status, reason) in [
+        (202, "Accepted"),
+        (409, "Conflict"),
+        (410, "Gone"),
+        (413, "Content Too Large"),
+        (415, "Unsupported Media Type"),
+        (429, "Too Many Requests"),
+        (503, "Service Unavailable"),
+    ] {
+        let mut client = Client::new(b"");
+        write_response(&mut client, Response::text(status, "x")).unwrap();
+        let expected = format!("HTTP/1.1 {status} {reason}\r\n");
+        assert!(client.output.starts_with(expected.as_bytes()), "{status}");
+    }
+}
+
+#[test]
+fn a_budget_grows_with_the_data_and_runs_out() {
+    let mut budgeted = Budgeted::new(Client::new(&[7; 64]), Duration::from_millis(30), 16);
+    let mut buf = [0; 64];
+    let mut read = 0;
+    while read < 64 {
+        read += budgeted.read_within(&mut buf[read..], Duration::from_millis(1)).unwrap();
+    }
+    // 64 bytes at 16 a second earn four more seconds.
+    assert!(budgeted.left().unwrap() > Duration::from_secs(3));
+
+    let mut short = Budgeted::new(Client::new(b""), Duration::from_millis(5), 1_000_000);
+    std::thread::sleep(Duration::from_millis(10));
+    assert!(short.left().is_none());
+    assert_eq!(short.read_within(&mut buf, Duration::from_secs(1)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert_eq!(short.write_all(b"late").unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(short.into_inner().output.is_empty());
+}
