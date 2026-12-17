@@ -167,3 +167,121 @@ fn a_spent_budget_ends_the_reading_of_a_slow_request_at_once() {
         assert!(took < Duration::from_secs(2), "{took:?}");
     }
 }
+
+/// Refuses every request before its body, as a server checking credentials does.
+#[derive(Default)]
+struct Refusing(Files);
+
+impl UploadSink for Refusing {
+    fn start(&mut self, request: &Request, file_name: &[u8]) {
+        self.0.start(request, file_name);
+    }
+
+    fn write(&mut self, data: &[u8]) {
+        self.0.write(data);
+    }
+
+    fn end(&mut self) {}
+
+    fn abort(&mut self) {}
+}
+
+impl Handler for Refusing {
+    fn accepts(&mut self, request: &Request) -> Option<Response> {
+        (request.access_code.as_deref() != Some(b"RIGHT")).then(|| Response::text(401, "code"))
+    }
+
+    fn takes_upload(&self, _: &Request) -> bool {
+        true
+    }
+
+    fn handle(&mut self, _: &Request) -> Response {
+        Response::text(500, "not asked")
+    }
+}
+
+#[test]
+fn a_refused_request_is_answered_before_its_body_is_read() {
+    let body = [
+        b"--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"f\"\r\n\r\n".as_slice(),
+        &[7; 100_000],
+        b"\r\n--b--\r\n",
+    ]
+    .concat();
+    let head = format!(
+        "POST /up HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    let mut client = Client::new(&[head.as_bytes(), &body].concat());
+    let mut refusing = Refusing::default();
+    assert!(read_request(&mut client, &mut refusing).is_none());
+    assert!(String::from_utf8_lossy(&client.output).starts_with("HTTP/1.1 401 Unauthorized"));
+    assert!(refusing.0.parts.is_empty(), "no part reached the sink");
+    // The headers and a short drain, not the body.
+    assert!(client.at < head.len() + 2 * 4096 + 64, "{} bytes read", client.at);
+
+    let right = head.replace("POST /up HTTP/1.1\r\n", "POST /up HTTP/1.1\r\nX-Paperust-Code: RIGHT\r\n");
+    let mut client = Client::new(&[right.as_bytes(), &body].concat());
+    let mut accepted = Refusing::default();
+    assert!(read_request(&mut client, &mut accepted).is_some());
+    assert_eq!(accepted.0.parts[0].1.len(), 100_000);
+}
+
+#[test]
+fn a_read_cap_bounds_the_bytes_of_a_request() {
+    let mut capped = Budgeted::new(Client::new(&[1; 100]), Duration::from_secs(5), 1_000).with_read_cap(10);
+    let mut buf = [0; 64];
+    let mut read = 0;
+    let error = loop {
+        match capped.read_within(&mut buf, Duration::from_millis(1)) {
+            Ok(count) => read += count,
+            Err(error) => break error,
+        }
+    };
+    assert_eq!((read, error.kind()), (10, io::ErrorKind::ConnectionAborted));
+}
+
+/// Takes writes only within the time it is given; records each wait.
+struct Slow {
+    waits: Vec<Duration>,
+}
+
+impl Connection for Slow {
+    fn read_within(&mut self, _: &mut [u8], _: Duration) -> io::Result<usize> {
+        Ok(0)
+    }
+
+    fn write_all(&mut self, _: &[u8]) -> io::Result<()> {
+        panic!("a budgeted write gives its time");
+    }
+
+    fn write_within(&mut self, _: &[u8], wait: Duration) -> io::Result<()> {
+        self.waits.push(wait);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_budgeted_write_waits_no_longer_than_the_time_left() {
+    let mut budgeted = Budgeted::new(Slow { waits: Vec::new() }, Duration::from_millis(500), 1_000_000);
+    budgeted.write_all(&[0; 10_000]).unwrap();
+    let waits = budgeted.into_inner().waits;
+    assert_eq!(waits.len(), 3, "4 KiB pieces");
+    assert!(waits.iter().all(|wait| *wait <= Duration::from_millis(500) && !wait.is_zero()));
+}
+
+#[test]
+fn a_client_that_does_not_read_is_dropped_at_the_end_of_the_budget() {
+    use std::io::Read;
+    let (mut client, server) = half_request(b"");
+    let mut budgeted = Budgeted::new(server, Duration::from_millis(300), 1_000_000);
+    let started = std::time::Instant::now();
+    // Far more than the socket buffers hold, while the client reads nothing.
+    let written = budgeted.write_all(&vec![0; 64 << 20]);
+    let took = started.elapsed();
+    assert!(written.is_err());
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    drop(budgeted);
+    let mut sink = Vec::new();
+    let _ = client.read_to_end(&mut sink);
+}

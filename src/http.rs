@@ -38,6 +38,13 @@ pub trait Connection {
     /// an error of kind `WouldBlock` or `TimedOut` when nothing came in time.
     fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize>;
     fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
+
+    /// Writes all of `data`, giving up when the peer has not taken it within about `wait`; a
+    /// connection that cannot tell takes as long as [`Connection::write_all`] does.
+    fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+        let _ = wait;
+        self.write_all(data)
+    }
 }
 
 impl Connection for std::net::TcpStream {
@@ -51,6 +58,11 @@ impl Connection for std::net::TcpStream {
         self.set_write_timeout(Some(IDLE_TIMEOUT))?;
         io::Write::write_all(self, data)
     }
+
+    fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+        self.set_write_timeout(Some(wait.clamp(Duration::from_millis(1), IDLE_TIMEOUT)))?;
+        io::Write::write_all(self, data)
+    }
 }
 
 /// A connection with an overall deadline that grows with the data moved: `budget`, plus a
@@ -58,7 +70,9 @@ impl Connection for std::net::TcpStream {
 /// hold a server that serves one connection at a time for long. Writes go out in pieces of 4 KiB,
 /// so one large write cannot stretch past the deadline either. Once the time is spent, reads and
 /// writes fail with [`ErrorKind::ConnectionAborted`]: unlike a read that timed out, which the
-/// reader of a request tries again until its own timeouts, the connection is over.
+/// reader of a request tries again until its own timeouts, the connection is over. A piece is
+/// written within the time left ([`Connection::write_within`]), so a client that does not read
+/// cannot stretch it either; [`Budgeted::with_read_cap`] also bounds the bytes read.
 #[derive(Debug)]
 pub struct Budgeted<C> {
     conn: C,
@@ -66,13 +80,30 @@ pub struct Budgeted<C> {
     transferred: u64,
     budget: Duration,
     bytes_per_second: u64,
+    read: u64,
+    read_cap: u64,
 }
 
 impl<C: Connection> Budgeted<C> {
     /// `conn` with `budget` from now, growing by a second per `bytes_per_second` moved (at
     /// least 1).
     pub fn new(conn: C, budget: Duration, bytes_per_second: u64) -> Self {
-        Self { conn, started: Instant::now(), transferred: 0, budget, bytes_per_second: bytes_per_second.max(1) }
+        Self {
+            conn,
+            started: Instant::now(),
+            transferred: 0,
+            budget,
+            bytes_per_second: bytes_per_second.max(1),
+            read: 0,
+            read_cap: u64::MAX,
+        }
+    }
+
+    /// At most `max` bytes are read in all, the request with its body; past them reads fail as
+    /// for a spent budget.
+    pub fn with_read_cap(mut self, max: u64) -> Self {
+        self.read_cap = max;
+        self
     }
 
     /// The connection back.
@@ -97,17 +128,31 @@ impl<C: Connection> Connection for Budgeted<C> {
         let Some(left) = self.left() else {
             return Err(spent());
         };
-        let read = self.conn.read_within(buf, wait.min(left))?;
+        let room = usize::try_from(self.read_cap - self.read).unwrap_or(usize::MAX).min(buf.len());
+        if room == 0 && !buf.is_empty() {
+            return Err(io::Error::new(ErrorKind::ConnectionAborted, "the request is too large"));
+        }
+        let read = self.conn.read_within(&mut buf[..room], wait.min(left))?;
         self.transferred += read as u64;
+        self.read += read as u64;
         Ok(read)
     }
 
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        self.write_within(data, Duration::MAX)
+    }
+
+    fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+        let deadline = Instant::now().checked_add(wait);
         for piece in data.chunks(4096) {
-            if self.left().is_none() {
+            let Some(left) = self.left() else {
+                return Err(spent());
+            };
+            let wait = deadline.map_or(left, |deadline| left.min(deadline.saturating_duration_since(Instant::now())));
+            if wait.is_zero() {
                 return Err(spent());
             }
-            self.conn.write_all(piece)?;
+            self.conn.write_within(piece, wait)?;
             self.transferred += piece.len() as u64;
         }
         Ok(())
@@ -217,6 +262,14 @@ pub trait UploadSink {
 
 /// The application side of the server.
 pub trait Handler: UploadSink {
+    /// Called once the headers of `request` are read, before its body: an answer refuses it
+    /// then (the address or the credentials are wrong), so that no body is read for a client
+    /// that may not send one. `None` reads on.
+    fn accepts(&mut self, request: &Request) -> Option<Response> {
+        let _ = request;
+        None
+    }
+
     /// Called before a multipart form of `request` is read: whether its path takes uploads.
     fn takes_upload(&self, request: &Request) -> bool;
     fn handle(&mut self, request: &Request) -> Response;
@@ -408,6 +461,12 @@ pub fn parse_arguments(data: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 fn send_error<C: Connection>(input: &mut Input<'_, C>, status: u16) {
     let head = format!("HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", reason(status));
     let _ = input.conn.write_all(head.as_bytes());
+    drain(input);
+}
+
+/// Reads past a little of what the client still sends, so that closing does not reset the
+/// connection before it read the answer.
+fn drain<C: Connection>(input: &mut Input<'_, C>) {
     let start = Instant::now();
     let mut drained = 0;
     let mut sink = [0u8; 64];
@@ -464,7 +523,8 @@ pub fn serve<C: Connection, H: Handler>(conn: &mut C, handler: &mut H) {
 /// Reads one request as [`serve`] does, file parts of a multipart form going to `handler` as
 /// they arrive, without answering it: a server that answers later (a long poll) keeps the
 /// connection and calls [`write_response`] when it has the answer. `None` when the request was
-/// malformed or cut off; an error answer has then been sent where [`serve`] sends one. Bytes the
+/// malformed or cut off, or [`Handler::accepts`] refused it before its body; an answer has then
+/// been sent where [`serve`] sends one (the refusal itself). Bytes the
 /// client sent after the request are dropped (one request per connection).
 pub fn read_request<C: Connection, H: Handler>(conn: &mut C, handler: &mut H) -> Option<Request> {
     let mut input = Input::new(conn);
@@ -544,6 +604,11 @@ fn read_from<C: Connection, H: Handler>(input: &mut Input<'_, C>, handler: &mut 
         } else if let Some(value) = header_value(&line, "X-Paperust-Code") {
             request.access_code = Some(value.to_vec());
         }
+    }
+    if let Some(response) = handler.accepts(&request) {
+        let _ = write_response(input.conn, response);
+        drain(input);
+        return None;
     }
     if method == Method::Post {
         if let Some(boundary) = boundary {
