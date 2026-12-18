@@ -23,15 +23,19 @@ name = "paperust-fonts"
 version = "0.0.0"
 
 [[patch.unused]]
+name = "paperust-hyphen"
+version = "0.0.0"
+
+[[patch.unused]]
 name = "paperust-drivers"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-layout"
+name = "paperust-doc"
 version = "0.0.0"
 
 [[patch.unused]]
-name = "paperust-hyphen"
+name = "paperust-layout"
 version = "0.0.0"
 
 [[patch.unused]]
