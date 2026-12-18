@@ -113,6 +113,14 @@ name = "paperust-hyphen"
 version = "0.0.0"
 
 [[patch.unused]]
+name = "paperust-drivers"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-doc"
+version = "0.0.0"
+
+[[patch.unused]]
 name = "paperust-layout"
 version = "0.0.0"
 
