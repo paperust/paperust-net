@@ -153,6 +153,8 @@ fn jobs_are_printed_to_printouts() {
     let mut row = [0u8; 4];
     bitmap.read_raw_row(&mut row, 0).unwrap();
     assert_eq!(&row[..2], &[0, 0], "black is palette entry 0");
+    // Closed before the folder is removed: FAT refuses to delete an open file.
+    drop(bitmap);
 
     // Refused jobs store nothing: a format it does not print, a broken document.
     assert_eq!(
