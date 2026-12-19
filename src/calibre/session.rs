@@ -58,6 +58,10 @@ const TOTAL_SPACE_CAP: usize = 64;
 const FREE_SPACE_CAP: usize = 128;
 /// The length prefix buffer (`len_buf[16]`): at most 15 digits.
 const LEN_PREFIX_CAP: usize = 16;
+/// The connection's own buffer: the session reads into buffers of its own, which take the data
+/// straight from the transport once they are this large, so only the length prefixes, read a
+/// byte at a time, pass through it.
+const CONN_BUFFER: usize = 64;
 /// `library_name[64]`.
 const LIBRARY_NAME_CAP: usize = 64;
 /// `library_uuid[37]` and the book uuid.
@@ -148,7 +152,7 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
     pub fn new(config: DeviceConfig, transport: T, storage: S, events: E, clock: C) -> Self {
         Self {
             config,
-            conn: Conn::new(transport),
+            conn: Conn::new(transport).with_max_buffer(CONN_BUFFER),
             storage,
             events,
             clock,
