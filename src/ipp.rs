@@ -1,7 +1,7 @@
 //! The IPP printer core (`lib/Ipp` of the C++ firmware): an HTTP/1.1 loop for one client, the
 //! IPP request parser and response writer, the printer object, and the raster path
 //! `RasterDecoder -> PageScaler -> ScaledPageSink`. It does no I/O of its own: bytes come and
-//! go through a [`transport::Transport`], the clock is a callback, and pages leave through
+//! go through a [`crate::http_core::Transport`], the clock is a callback, and pages leave through
 //! [`scaler::ScaledPageSink`].
 //!
 //! Where the C++ functions take `const char*`, these take byte slices and read them up to the
@@ -16,7 +16,6 @@ pub mod proto;
 pub mod raster;
 pub mod scaler;
 pub mod service;
-pub mod transport;
 pub mod writer;
 
 /// The C string view of `bytes`: everything before the first NUL.

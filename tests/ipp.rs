@@ -4,13 +4,13 @@
 
 use std::io;
 
+use paperust_net::http_core::{Body, Conn, Framing, Transport};
 use paperust_net::ipp::http::HttpConnection;
 use paperust_net::ipp::parser::{self, Request};
 use paperust_net::ipp::proto;
 use paperust_net::ipp::raster::{DecodeResult, MAX_HEIGHT_PX, PageSink, RasterDecoder};
 use paperust_net::ipp::scaler::{PageScaler, ScaledPageSink};
 use paperust_net::ipp::service::{Service, ServiceConfig};
-use paperust_net::ipp::transport::{BodyReader, ByteReader, Transport};
 
 const CAP: u64 = 1 << 20;
 
@@ -32,7 +32,7 @@ impl MemTransport {
 }
 
 impl Transport for MemTransport {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_within(&mut self, buf: &mut [u8], _: std::time::Duration) -> io::Result<usize> {
         if self.in_pos >= self.inbound.len() {
             return Ok(0);
         }
@@ -42,7 +42,7 @@ impl Transport for MemTransport {
         Ok(n)
     }
 
-    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+    fn write_within(&mut self, buf: &[u8], _: std::time::Duration) -> io::Result<()> {
         self.outbound.extend_from_slice(buf);
         Ok(())
     }
@@ -144,9 +144,9 @@ fn pwg_doc(fields: &[(usize, u32)]) -> Vec<u8> {
 }
 
 /// Runs `f` on an identity body of `len` bytes over `input`, capped at 1 MB.
-fn with_body<R>(input: Vec<u8>, len: u64, f: impl FnOnce(&mut BodyReader<'_, MemTransport>) -> R) -> R {
-    let mut reader = ByteReader::new(MemTransport::new(input));
-    let mut body = BodyReader::new(&mut reader, false, len, CAP);
+fn with_body<R>(input: Vec<u8>, len: u64, f: impl FnOnce(&mut Body<'_, MemTransport>) -> R) -> R {
+    let mut conn = Conn::new(MemTransport::new(input));
+    let mut body = Body::new(&mut conn, Framing::Length(len), CAP);
     f(&mut body)
 }
 
@@ -233,8 +233,9 @@ fn serve_wire_capped(
 ) -> Vec<u8> {
     let mut io = MemTransport::new(wire);
     io.max_read_chunk = max_read_chunk;
-    HttpConnection::new(service, max_job_bytes).serve(&mut io, || 1);
-    io.outbound
+    let mut conn = Conn::new(io);
+    HttpConnection::new(service, max_job_bytes).serve(&mut conn, || 1);
+    conn.into_inner().outbound
 }
 
 /// The IPP status of an HTTP response: the body opens with a two-byte version.
@@ -459,7 +460,7 @@ fn parse_name_grammar_and_values() {
 }
 
 /// A body read as the C++ `int`: the byte count, or -1 on an error.
-fn read_code(body: &mut BodyReader<'_, MemTransport>, buf: &mut [u8]) -> i64 {
+fn read_code(body: &mut Body<'_, MemTransport>, buf: &mut [u8]) -> i64 {
     body.read(buf).map_or(-1, |n| n as i64)
 }
 
@@ -468,8 +469,8 @@ fn chunked_framing() {
     // Chunked framing: the data chunk reads back, then the framing verdict comes from the
     // second read.
     let chunked_second_read = |wire: &str, name: &str, expected: i64| {
-        let mut reader = ByteReader::new(MemTransport::new(wire.as_bytes().to_vec()));
-        let mut body = BodyReader::new(&mut reader, true, 0, CAP);
+        let mut conn = Conn::new(MemTransport::new(wire.as_bytes().to_vec()));
+        let mut body = Body::new(&mut conn, Framing::Chunked, CAP);
         let mut buf = [0u8; 8];
         let data = read_code(&mut body, &mut buf);
         let after = read_code(&mut body, &mut buf);
@@ -482,8 +483,8 @@ fn chunked_framing() {
     // The latch must hold on a third read: without it, this body resyncs on the trailing
     // valid zero chunk and returns 0.
     {
-        let mut reader = ByteReader::new(MemTransport::new(b"3\r\nabc\r\nx\r\n0\r\n\r\n".to_vec()));
-        let mut body = BodyReader::new(&mut reader, true, 0, CAP);
+        let mut conn = Conn::new(MemTransport::new(b"3\r\nabc\r\nx\r\n0\r\n\r\n".to_vec()));
+        let mut body = Body::new(&mut conn, Framing::Chunked, CAP);
         let mut buf = [0u8; 8];
         read_code(&mut body, &mut buf);
         read_code(&mut body, &mut buf);
@@ -507,16 +508,6 @@ fn chunked_framing() {
     // The C++ block builds the 33-field wire but never checks it; the check follows its
     // comment.
     chunked_second_read(&trailers(33), "chunks: 33 trailer fields rejected", -1);
-}
-
-#[test]
-fn read_line_edge_cr() {
-    // readLine strips the CR when the line break lands at the buffer edge.
-    let mut reader = ByteReader::new(MemTransport::new(b"ab\r\ncd\r\n".to_vec()));
-    let mut line = Vec::new();
-    assert!(reader.read_line(&mut line, 4) && line == b"ab", "readline: edge CR stripped");
-    let mut line2 = Vec::new();
-    assert!(reader.read_line(&mut line2, 8) && line2 == b"cd", "readline: next line intact");
 }
 
 // --- RasterDecoder ---

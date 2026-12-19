@@ -7,9 +7,9 @@ use super::parser::Request;
 use super::proto::*;
 use super::raster::{DecodeResult, RasterDecoder};
 use super::scaler::{PageScaler, ScaledPageSink};
-use super::transport::{BodyReader, Transport};
 use super::until_nul;
 use super::writer::Writer;
+use crate::http_core::{Body, Transport};
 
 const ADVERTISED_DPI: i32 = 300;
 // PWG media sizes in hundredths of millimetres (media-size collections).
@@ -236,7 +236,7 @@ impl<S: ScaledPageSink> Service<S> {
     }
 
     /// `runPrintJob`: checks the job, decodes the document and drains the rest of it.
-    fn run_print_job<T: Transport>(&mut self, req: &Request, body: &mut BodyReader<'_, T>) -> u16 {
+    fn run_print_job<T: Transport>(&mut self, req: &Request, body: &mut Body<'_, T>) -> u16 {
         // RFC 8011 precedence: an unsupported document format outranks job template errors,
         // and Validate-Job must see the same order.
         if !document_format_accepted(&req.document_format) {
@@ -283,7 +283,7 @@ impl<S: ScaledPageSink> Service<S> {
     pub fn handle<T: Transport>(
         &mut self,
         req: &Request,
-        body: &mut BodyReader<'_, T>,
+        body: &mut Body<'_, T>,
         out: &mut [u8],
         up_time_seconds: u32,
     ) -> usize {

@@ -10,11 +10,13 @@
 //! temporary file when the page is complete, and renamed to the next free name when the
 //! service accepts the whole job.
 //!
-//! Everything from the network is hostile. The core bounds lines, headers, bodies and pages;
-//! the socket here bounds time: a read gets nothing for 2.5 s, or the connection reaches 120 s
-//! (the core checks its own 120 s only between requests), and the connection ends.
+//! Everything from the network is hostile. The HTTP core bounds the head and the body, the IPP
+//! core the attributes and pages; time is bounded by the connection: a read that gets nothing
+//! for [`crate::http_core::STALL`], or the connection reaching 120 s (the IPP loop checks its own
+//! 120 s only between requests), ends it.
 
-use std::io::{self, Read, Write};
+use std::cell::Cell;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,8 +28,8 @@ use std::time::{Duration, Instant};
 use super::http::HttpConnection;
 use super::scaler::ScaledPageSink;
 use super::service::{Service, ServiceConfig};
-use super::transport::Transport;
 use crate::card::{Card, FreeSpace, Staged};
+use crate::http_core::{Conn, Socket};
 use crate::mdns::{self, Advertiser, Responder, ServiceInfo};
 use crate::worker::{self, Updates, Worker};
 
@@ -40,11 +42,9 @@ pub const HOST: &str = "paperust";
 /// `QUEUE_DIR`: where printouts go, from the card's root.
 pub const FOLDER: &str = "/printouts";
 /// The longest a stopped printer runs on: every wait is cut into slices this long.
-pub const STOP_CHECK: Duration = Duration::from_millis(100);
+pub const STOP_CHECK: Duration = crate::http_core::STOP_CHECK;
 /// Dropping a [`Link`] waits this long for its thread.
 pub const JOIN_WAIT: Duration = Duration::from_secs(2);
-/// `CLIENT_READ_TIMEOUT_MS`.
-const READ_STALL: Duration = Duration::from_millis(2500);
 /// `CONNECTION_BUDGET_MS`.
 const CONNECTION_BUDGET: Duration = Duration::from_secs(120);
 /// A response that cannot go out for this long ends the connection.
@@ -168,78 +168,6 @@ pub enum Update {
     PrintFailed,
     /// The printer could not start (the port); the last update.
     Failed,
-}
-
-/// The connection to one client: reads and writes in waits of [`STOP_CHECK`].
-struct Socket<'a> {
-    stream: TcpStream,
-    stop: &'a AtomicBool,
-    /// The end of the connection's budget.
-    deadline: Instant,
-    /// Queries are answered while a client is served, every [`STOP_CHECK`] at most.
-    advertiser: Option<&'a Advertiser>,
-    last_poll: Instant,
-}
-
-impl Socket<'_> {
-    fn advertise(&mut self) {
-        if let Some(advertiser) = self.advertiser
-            && self.last_poll.elapsed() >= STOP_CHECK
-        {
-            self.last_poll = Instant::now();
-            advertiser.poll();
-        }
-    }
-}
-
-impl Transport for Socket<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let stall = Instant::now() + READ_STALL;
-        loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            self.advertise();
-            let now = Instant::now();
-            let until = stall.min(self.deadline);
-            if now >= until {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            let wait = (until - now).clamp(Duration::from_millis(1), STOP_CHECK);
-            self.stream.set_read_timeout(Some(wait))?;
-            match self.stream.read(buf) {
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                other => return other,
-            }
-        }
-    }
-
-    fn write(&mut self, mut buf: &[u8]) -> io::Result<()> {
-        let until = Instant::now() + WRITE_WAIT;
-        while !buf.is_empty() {
-            // After a stop nothing more goes out: the thread ends at once.
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            self.stream.set_write_timeout(Some(left.min(STOP_CHECK)))?;
-            match self.stream.write(buf) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => buf = buf.get(n..).unwrap_or_default(),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
 }
 
 /// `print-NNNNNN.bmp` and its number (`parsePrintSequence`): up to ten digits, at most
@@ -496,23 +424,25 @@ impl Printer {
 
     /// One client until it closes, fails or runs out of time.
     fn serve(&mut self, stream: TcpStream) {
-        if stream.set_nonblocking(false).is_err() {
-            return;
-        }
         let _ = stream.set_nodelay(true);
-        let stop = Arc::clone(&self.stop);
-        let mut socket = Socket {
-            stream,
-            stop: &stop,
-            deadline: Instant::now() + CONNECTION_BUDGET,
-            advertiser: self.advertiser.as_ref(),
-            last_poll: Instant::now(),
+        // Queries are answered while a client is served, every [`STOP_CHECK`] at most.
+        let last_poll = Cell::new(Instant::now());
+        let advertiser = self.advertiser.as_ref();
+        let advertise = || {
+            if let Some(advertiser) = advertiser
+                && last_poll.get().elapsed() >= STOP_CHECK
+            {
+                last_poll.set(Instant::now());
+                advertiser.poll();
+            }
         };
+        let socket = Socket::new(stream).with_stop(Arc::clone(&self.stop)).with_tick(&advertise);
+        let mut conn = Conn::new(socket).with_budget(CONNECTION_BUDGET, 0).with_write_wait(WRITE_WAIT);
         let started = self.started;
         let up_time = move || started.elapsed().as_secs() as u32;
         let jobs = self.service.jobs_completed();
-        HttpConnection::new(&mut self.service, self.max_job_bytes).serve(&mut socket, up_time);
-        let _ = socket.stream.shutdown(std::net::Shutdown::Both);
+        HttpConnection::new(&mut self.service, self.max_job_bytes).serve(&mut conn, up_time);
+        let _ = conn.into_inner().into_inner().shutdown(std::net::Shutdown::Both);
         // A job the service refused after a page was complete did not print.
         let had_page = self.service.consumer_mut().abandon();
         if had_page && self.service.jobs_completed() == jobs {

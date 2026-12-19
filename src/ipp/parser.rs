@@ -4,7 +4,7 @@
 //! validates and skips all others.
 
 use super::proto;
-use super::transport::{BodyReader, Transport};
+use crate::http_core::{Body, Transport};
 
 /// `IppRequest::documentFormat` buffer size.
 pub const DOCUMENT_FORMAT_CAP: usize = 48;
@@ -54,23 +54,23 @@ impl Default for Request {
     }
 }
 
-fn read_u16<T: Transport>(body: &mut BodyReader<'_, T>) -> Option<u16> {
+fn read_u16<T: Transport>(body: &mut Body<'_, T>) -> Option<u16> {
     let mut b = [0u8; 2];
     body.read_exact(&mut b).then(|| u16::from_be_bytes(b))
 }
 
-fn read_u32<T: Transport>(body: &mut BodyReader<'_, T>) -> Option<u32> {
+fn read_u32<T: Transport>(body: &mut Body<'_, T>) -> Option<u32> {
     let mut b = [0u8; 4];
     body.read_exact(&mut b).then(|| u32::from_be_bytes(b))
 }
 
 /// Reads `len` bytes into a fresh buffer.
-fn read_vec<T: Transport>(body: &mut BodyReader<'_, T>, len: usize) -> Option<Vec<u8>> {
+fn read_vec<T: Transport>(body: &mut Body<'_, T>, len: usize) -> Option<Vec<u8>> {
     let mut value = vec![0u8; len];
     body.read_exact(&mut value).then_some(value)
 }
 
-fn skip_bytes<T: Transport>(body: &mut BodyReader<'_, T>, mut len: usize) -> bool {
+fn skip_bytes<T: Transport>(body: &mut Body<'_, T>, mut len: usize) -> bool {
     let mut scratch = [0u8; 64];
     while len > 0 {
         let chunk = len.min(scratch.len());
@@ -94,7 +94,7 @@ fn is_printable(bytes: &[u8]) -> bool {
 
 /// Reads the name of an attribute into `name`, cut to `NAME_CAP - 1` bytes; every declared
 /// byte must follow the RFC 8010 grammar. A NUL inside a name would alias an attribute.
-fn read_name<T: Transport>(body: &mut BodyReader<'_, T>, name_len: usize, name: &mut Vec<u8>) -> bool {
+fn read_name<T: Transport>(body: &mut Body<'_, T>, name_len: usize, name: &mut Vec<u8>) -> bool {
     let keep = name_len.min(NAME_CAP - 1);
     name.clear();
     name.resize(keep, 0);
@@ -125,7 +125,7 @@ fn read_name<T: Transport>(body: &mut BodyReader<'_, T>, name_len: usize, name: 
 /// `IppParser::parse`: false for a malformed stream or a transport error. On success `out`
 /// holds the request and `body` points at the document data. As in C++, a failed parse can
 /// leave `out` partly filled.
-pub fn parse<T: Transport>(body: &mut BodyReader<'_, T>, out: &mut Request) -> bool {
+pub fn parse<T: Transport>(body: &mut Body<'_, T>, out: &mut Request) -> bool {
     let mut hdr = [0u8; 8];
     if !body.read_exact(&mut hdr) {
         return false;
@@ -274,7 +274,7 @@ pub fn parse<T: Transport>(body: &mut BodyReader<'_, T>, out: &mut Request) -> b
 /// Reads a string value of 1 to `cap - 1` bytes into `field`, then checks it with `valid`.
 /// As in C++, the value is stored before the check.
 fn store<T: Transport>(
-    body: &mut BodyReader<'_, T>,
+    body: &mut Body<'_, T>,
     val_len: u16,
     cap: usize,
     field: &mut Vec<u8>,
@@ -290,7 +290,7 @@ fn store<T: Transport>(
 }
 
 /// An `integer` value in 1..=0x7FFFFFFF: RFC 8010 integers are exactly four octets.
-fn read_positive_integer<T: Transport>(body: &mut BodyReader<'_, T>, tag: u8, val_len: u16) -> Option<i32> {
+fn read_positive_integer<T: Transport>(body: &mut Body<'_, T>, tag: u8, val_len: u16) -> Option<i32> {
     if tag != proto::VTAG_INTEGER || val_len != 4 {
         return None;
     }
@@ -303,7 +303,7 @@ fn read_positive_integer<T: Transport>(body: &mut BodyReader<'_, T>, tag: u8, va
 
 /// RFC 8011 name(MAX) for `job-name`: nameWithoutLanguage, or nameWithLanguage of which only
 /// the name part is stored.
-fn parse_job_name<T: Transport>(body: &mut BodyReader<'_, T>, tag: u8, val_len: u16, job_name: &mut Vec<u8>) -> bool {
+fn parse_job_name<T: Transport>(body: &mut Body<'_, T>, tag: u8, val_len: u16, job_name: &mut Vec<u8>) -> bool {
     if tag == proto::VTAG_NAME_WITH_LANG {
         // Compound: language length, language, name length, name. Validate both parts.
         if val_len < 4 {
