@@ -4,6 +4,7 @@
 //! exchange as raw bytes.
 
 use std::io;
+use std::time::Duration;
 
 use super::config::{BookMeta, DeviceConfig};
 use super::json::{delete_lpaths, escape_error, extract_int, extract_string};
@@ -13,6 +14,7 @@ use super::{
     Error, FILE_CHUNK_SIZE, JSON_BUF_SIZE, MAX_FIELD_LEN, MAX_MSG_LEN, MAX_PATH_LEN, PASSWORD_LEN, RECV_TIMEOUT_MS,
     c_copy, until_nul,
 };
+use crate::http_core::{Conn, Transport};
 
 /// The opcodes of Calibre's `smart_device_app/driver.py` (`calibre_opcode_t`).
 pub mod op {
@@ -70,31 +72,9 @@ const ERROR_MSG_CAP: usize = 128;
 /// Consecutive would-block reads after which a book transfer has stalled.
 const MAX_STALLED_READS: u32 = 3;
 
-/// The TCP connection to Calibre. The firmware implements it over a socket whose receive
-/// timeout is [`RECV_TIMEOUT_MS`].
-pub trait Transport {
-    /// `calibre_socket_wait_readable`: `Ok(true)` when a read would not block (data or an
-    /// orderly close), `Ok(false)` after `timeout_ms` without.
-    fn wait_readable(&mut self, timeout_ms: u32) -> io::Result<bool>;
-    /// Reads up to `buf.len()` bytes: `Ok(0)` on an orderly close.
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize>;
-    /// Writes all of `buf`.
-    fn write(&mut self, buf: &[u8]) -> io::Result<()>;
-}
-
-impl<T: Transport + ?Sized> Transport for &mut T {
-    fn wait_readable(&mut self, timeout_ms: u32) -> io::Result<bool> {
-        (**self).wait_readable(timeout_ms)
-    }
-
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        (**self).read(buf)
-    }
-
-    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        (**self).write(buf)
-    }
-}
+/// A read of book data that gets nothing for this long is a stall; three in a row end the
+/// transfer.
+pub const READ_WAIT: Duration = Duration::from_secs(10);
 
 /// `calibre_callbacks_t`. Every method has the behaviour of an unset C callback.
 pub trait Events {
@@ -147,7 +127,7 @@ fn cut(mut text: Vec<u8>, cap: usize) -> Vec<u8> {
 /// never leaves the device: the handshake answers with its hash.
 pub struct Session<T, S, E, C> {
     config: DeviceConfig,
-    transport: T,
+    conn: Conn<T>,
     storage: S,
     events: E,
     clock: C,
@@ -168,7 +148,7 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
     pub fn new(config: DeviceConfig, transport: T, storage: S, events: E, clock: C) -> Self {
         Self {
             config,
-            transport,
+            conn: Conn::new(transport),
             storage,
             events,
             clock,
@@ -231,7 +211,7 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
     }
 
     pub fn transport(&self) -> &T {
-        &self.transport
+        self.conn.get_ref()
     }
 
     pub fn storage(&self) -> &S {
@@ -239,7 +219,13 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
     }
 
     pub fn transport_mut(&mut self) -> &mut T {
-        &mut self.transport
+        self.conn.get_mut()
+    }
+
+    /// `calibre_socket_wait_readable`: `Ok(true)` when a read would not wait (data or an
+    /// orderly close), `Ok(false)` after `timeout_ms` without.
+    pub fn wait_readable(&mut self, timeout_ms: u32) -> io::Result<bool> {
+        self.conn.poll_readable(Duration::from_millis(u64::from(timeout_ms)))
     }
 
     pub fn storage_mut(&mut self) -> &mut S {
@@ -279,7 +265,7 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
 
     /// `tcp_send_all`.
     fn send_all(&mut self, data: &[u8]) -> Result<(), Error> {
-        match self.transport.write(data) {
+        match self.conn.write_all(data) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::WriteZero => Err(self.fail(Error::Disconnected, "Connection closed")),
             Err(e) => Err(self.fail(Error::Socket, &e.to_string())),
@@ -323,13 +309,14 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
             if elapsed >= timeout_ms {
                 return Err(Error::Timeout);
             }
-            match self.transport.wait_readable(timeout_ms - elapsed) {
+            let left = Duration::from_millis(u64::from(timeout_ms - elapsed));
+            match self.conn.poll_readable(left) {
                 Ok(true) => {}
                 Ok(false) => return Err(Error::Timeout),
                 Err(e) => return Err(self.fail(Error::Socket, &e.to_string())),
             }
             let Some(rest) = buf.get_mut(done..) else { break };
-            match self.transport.read(rest) {
+            match self.conn.read_within(rest, left) {
                 Ok(0) => return Err(self.fail(Error::Disconnected, "Connection closed")),
                 // A transport cannot report more than it was given room for.
                 Ok(n) => done += n.min(rest.len()),
@@ -411,7 +398,7 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
         if self.state < State::Handshake {
             return Ok(());
         }
-        match self.transport.wait_readable(timeout_ms) {
+        match self.wait_readable(timeout_ms) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(e) => return Err(self.fail(Error::Socket, &e.to_string())),
@@ -643,7 +630,7 @@ impl<T: Transport, S: Storage, E: Events, C: FnMut() -> u32> Session<T, S, E, C>
             let mut stalled = 0;
             while pos < to_receive {
                 let Some(rest) = buf.get_mut(pos..) else { break };
-                match self.transport.read(rest) {
+                match self.conn.read_within(rest, READ_WAIT) {
                     Ok(0) => return Err(Error::Disconnected),
                     Ok(n) => {
                         pos += n.min(rest.len());

@@ -14,7 +14,7 @@
 //! control byte). The password never leaves [`Options`] but as the handshake's hash, and
 //! [`Options`] does not show it in `Debug`.
 
-use std::io::{self, Read, Write};
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -25,19 +25,15 @@ use std::time::{Duration, Instant};
 
 use super::config::{BookMeta, DeviceConfig};
 use super::discovery::{BROADCAST_INTERVAL_MS, BROADCAST_PORTS, Discovery, DiscoverySocket, MAX_BROADCASTS};
-use super::session::{Events, Session, Transport};
+use super::session::{Events, Session};
 use super::storage::Storage;
 use super::{Error, MAX_PATH_LEN};
 pub use crate::card::{Card, Incoming};
+use crate::http_core::Socket;
 use crate::worker::{self, Updates, Worker};
 
 /// The longest a stopped session runs on: every wait is cut into slices this long.
-pub const STOP_CHECK: Duration = Duration::from_millis(100);
-/// A read of book data that gets nothing for this long is a stall; three in a row end the
-/// transfer (the core's count).
-const READ_WAIT: Duration = Duration::from_secs(10);
-/// A write that cannot go out for this long ends the session.
-const WRITE_WAIT: Duration = Duration::from_secs(10);
+pub const STOP_CHECK: Duration = crate::http_core::STOP_CHECK;
 /// The TCP connection to the Calibre found must open within this.
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// How long the session waits for a message before it looks at the stop flag again.
@@ -232,85 +228,6 @@ impl DiscoverySocket for Probe {
     }
 }
 
-/// The TCP connection to Calibre. Waits are sliced so that the stop flag is seen.
-struct Wire {
-    stream: TcpStream,
-    stop: Arc<AtomicBool>,
-}
-
-impl Wire {
-    fn stopped() -> io::Error {
-        io::Error::from(io::ErrorKind::ConnectionAborted)
-    }
-
-    /// Calls `attempt` with read timeouts of at most [`STOP_CHECK`] until it gives something
-    /// other than a timeout, the stop flag is set, or `wait` has passed (`Ok(None)`).
-    fn sliced<T>(
-        &mut self,
-        wait: Duration,
-        mut attempt: impl FnMut(&mut TcpStream) -> io::Result<T>,
-    ) -> io::Result<Option<T>> {
-        let deadline = Instant::now() + wait;
-        loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(Self::stopped());
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            // A zero timeout means "block forever" to the socket.
-            self.stream.set_read_timeout(Some(left.clamp(Duration::from_millis(1), STOP_CHECK)))?;
-            match attempt(&mut self.stream) {
-                Ok(value) => return Ok(Some(value)),
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                    if Instant::now() >= deadline {
-                        return Ok(None);
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Transport for Wire {
-    fn wait_readable(&mut self, timeout_ms: u32) -> io::Result<bool> {
-        // Data or an orderly close (a peek of 0 bytes) both make a read return at once.
-        let readable =
-            self.sliced(Duration::from_millis(u64::from(timeout_ms)), |stream| stream.peek(&mut [0u8; 1]))?;
-        Ok(readable.is_some())
-    }
-
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.sliced(READ_WAIT, |stream| stream.read(buf))?.ok_or_else(|| io::ErrorKind::TimedOut.into())
-    }
-
-    /// Writes in waits of [`STOP_CHECK`], [`WRITE_WAIT`] in all; a stop ends it at once.
-    fn write(&mut self, mut buf: &[u8]) -> io::Result<()> {
-        let deadline = Instant::now() + WRITE_WAIT;
-        while !buf.is_empty() {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(Self::stopped());
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            self.stream.set_write_timeout(Some(left.min(STOP_CHECK)))?;
-            match self.stream.write(buf) {
-                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                Ok(n) => buf = buf.get(n..).unwrap_or_default(),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The session's callbacks: updates to the main loop, deletions on the card.
 struct Reporter {
     updates: Updates<Update>,
@@ -441,7 +358,7 @@ fn run(options: Options, stop: Arc<AtomicBool>, updates: Updates<Update>) -> Opt
         title: String::new(),
         last_progress: None,
     };
-    let wire = Wire { stream, stop: Arc::clone(&stop) };
+    let wire = Socket::new(stream).with_stop(Arc::clone(&stop));
     let started = Instant::now();
     let clock = move || started.elapsed().as_millis() as u32;
     let mut session = Session::new(device_config(&options.card), wire, card, reporter, clock);
@@ -457,7 +374,7 @@ fn run(options: Options, stop: Arc<AtomicBool>, updates: Updates<Update>) -> Opt
             return None;
         }
         // The core waits for a message in one go; waiting here first keeps it short.
-        match session.transport_mut().wait_readable(IDLE_WAIT_MS) {
+        match session.wait_readable(IDLE_WAIT_MS) {
             Ok(true) => heard = Instant::now(),
             Ok(false) if heard.elapsed() >= options.idle_limit => return Some(End::Disconnected),
             Ok(false) => continue,

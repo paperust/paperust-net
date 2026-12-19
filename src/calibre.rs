@@ -2,7 +2,8 @@
 //! protocol of Calibre's `smart_device_app` driver. The device finds Calibre over UDP
 //! ([`discovery`]), connects to it over TCP, and answers length-prefixed JSON messages
 //! ([`session`]); books stream into a [`storage::Storage`]. The core does no I/O of its own: bytes
-//! come and go through a [`session::Transport`], the clock is a callback, and the randomness
+//! come and go through a [`crate::http_core::Transport`] (buffered by a
+//! [`crate::http_core::Conn`]), the clock is a callback, and the randomness
 //! of the device uuid is an input. [`net`] runs it over `std::net` sockets on a thread.
 //!
 //! Where the C functions take `const char*`, these take byte slices and read them up to the

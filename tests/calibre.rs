@@ -7,12 +7,14 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::time::Duration;
 
 use paperust_net::calibre::config::{BookMeta, DeviceConfig, gen_uuid};
 use paperust_net::calibre::discovery::{self, Discovery, DiscoverySocket, parse_reply};
-use paperust_net::calibre::session::{Events, Session, State, Transport, parse_book_metadata};
+use paperust_net::calibre::session::{Events, Session, State, parse_book_metadata};
 use paperust_net::calibre::storage::{Storage, validate_lpath, validate_size};
 use paperust_net::calibre::{Error, MAX_BOOK_SIZE, json, sha1};
+use paperust_net::http_core::Transport;
 
 const UUID: &str = "11111111-2222-4333-8444-555555555555";
 
@@ -57,22 +59,23 @@ impl Wire {
 }
 
 impl Transport for Wire {
-    fn wait_readable(&mut self, _timeout_ms: u32) -> io::Result<bool> {
-        Ok(self.pos < self.inbound.len() || self.after == AfterScript::Close)
-    }
-
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.read_errors.front().is_some_and(|(at, _)| *at == self.pos) {
+    /// The script, then a close or silence; an injected error comes once, at the first read that
+    /// starts at or past its offset (the session reads ahead through its buffer).
+    fn read_within(&mut self, buf: &mut [u8], _wait: Duration) -> io::Result<usize> {
+        if self.read_errors.front().is_some_and(|(at, _)| *at <= self.pos) {
             let (_, kind) = self.read_errors.pop_front().unwrap();
             return Err(io::Error::from(kind));
         }
         let n = (self.inbound.len() - self.pos).min(buf.len()).min(self.max_read);
+        if n == 0 && self.after == AfterScript::Silent {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         buf[..n].copy_from_slice(&self.inbound[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
     }
 
-    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+    fn write_within(&mut self, buf: &[u8], _wait: Duration) -> io::Result<()> {
         if self.fail_writes {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         }
