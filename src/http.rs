@@ -208,6 +208,21 @@ fn disposition_param(line: &[u8], key: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// The `boundary` parameter of a `Content-Type` value: found by its name (in any case) among
+/// the parameters after the first `;`, up to the next `;`, its quotes removed.
+fn boundary_param(value: &[u8]) -> Option<Vec<u8>> {
+    value.split(|byte| *byte == b';').skip(1).find_map(|param| {
+        let param = crate::http_core::trim_ows(param);
+        let (name, value) = param.split_at(param.iter().position(|byte| *byte == b'=')?);
+        if !crate::http_core::trim_ows(name).eq_ignore_ascii_case(b"boundary") {
+            return None;
+        }
+        let value = crate::http_core::trim_ows(&value[1..]);
+        let value = value.strip_prefix(b"\"").and_then(|inner| inner.strip_suffix(b"\"")).unwrap_or(value);
+        Some(value.to_vec())
+    })
+}
+
 /// A bodiless answer, then a short drain so that closing keeps it.
 fn send_error<T: Transport>(conn: &mut Conn<T>, status: u16) {
     let head = format!("HTTP/1.1 {status} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", reason(status));
@@ -264,12 +279,10 @@ pub fn read_request<T: Transport, H: Handler>(conn: &mut Conn<T>, handler: &mut 
     let mut boundary = None;
     if let Some(value) = head.header("Content-Type") {
         if starts_with_ignore_case(value, b"multipart/") {
-            let at = value.iter().position(|byte| *byte == b'=').map_or(0, |at| at + 1);
-            let found: Vec<u8> = value[at..].iter().copied().filter(|byte| *byte != b'"').collect();
-            if found.is_empty() || found.len() > MAX_BOUNDARY_LEN {
-                return error(conn, 400);
+            match boundary_param(value) {
+                Some(found) if !found.is_empty() && found.len() <= MAX_BOUNDARY_LEN => boundary = Some(found),
+                _ => return error(conn, 400),
             }
-            boundary = Some(found);
         } else if starts_with_ignore_case(value, b"application/x-www-form-urlencoded") {
             url_encoded = true;
         }
@@ -369,6 +382,10 @@ fn part_data<T: Transport>(
 ) -> Option<bool> {
     let marker = finder.needle();
     loop {
+        // A stopping service writes nothing more of what is buffered.
+        if body.conn().get_ref().is_stopped() {
+            return None;
+        }
         let available = body.available();
         if let Some(at) = finder.find(available) {
             if !deliver(&available[..at]) {
@@ -452,10 +469,13 @@ fn read_form<T: Transport, H: Handler>(
                         value.extend_from_slice(data);
                         value.len() <= MAX_POST_ARG_LEN && !late()
                     });
-                    if more.is_none() || fields.len() >= MAX_POST_ARGS {
+                    if more.is_none() {
                         return false;
                     }
-                    fields.push((name, value));
+                    // Fields past MAX_POST_ARGS are read past and ignored, as query arguments are.
+                    if fields.len() < MAX_POST_ARGS {
+                        fields.push((name, value));
+                    }
                     more
                 }
                 Some(file_name) => {

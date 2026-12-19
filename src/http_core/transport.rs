@@ -24,6 +24,12 @@ pub trait Transport {
     /// Writes all of `data`, giving up with `TimedOut` when the peer has not taken it within
     /// about `wait`.
     fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()>;
+
+    /// Whether the service behind this connection is stopping, so that what is already
+    /// buffered is not acted on (written to the card) any more.
+    fn is_stopped(&self) -> bool {
+        false
+    }
 }
 
 impl<T: Transport + ?Sized> Transport for &mut T {
@@ -33,6 +39,10 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 
     fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
         (**self).write_within(data, wait)
+    }
+
+    fn is_stopped(&self) -> bool {
+        (**self).is_stopped()
     }
 }
 
@@ -148,6 +158,10 @@ impl<'a> Socket<'a> {
 }
 
 impl Transport for Socket<'_> {
+    fn is_stopped(&self) -> bool {
+        self.stopped()
+    }
+
     fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
         let deadline = Instant::now().checked_add(wait);
         loop {

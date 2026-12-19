@@ -3,17 +3,20 @@
 //! serves it with [`super::serve`] over a [`Socket`] that sees the stop flag within
 //! [`STOP_CHECK`](crate::http_core::STOP_CHECK), within the budget of [`Options`]; after each
 //! connection the [`Site`] gives its news (the files it deleted), which wait in a bounded queue
-//! for [`Link::poll`]. Dropping the [`Link`] stops the thread and waits for it, at most
+//! for [`Link::poll`] with a note of the connection served (its peer and time, for a log).
+//! After each answer the thread closes its side and reads what the client still sends for a
+//! moment, so that closing does not reset the connection before the client read the answer.
+//! Dropping the [`Link`] stops the thread and waits for it, at most
 //! [`JOIN_WAIT`]; a thread still held then (by a write to the card) ends on its own, and
 //! [`crate::workers_running`] counts it until it does.
 
 use std::io;
-use std::net::TcpListener;
+use std::net::{Shutdown, SocketAddr, TcpListener};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Handler, serve};
 use crate::http_core::{Conn, Socket};
@@ -23,6 +26,19 @@ use crate::worker::{self, Updates, Worker};
 pub const JOIN_WAIT: Duration = Duration::from_secs(2);
 /// The wait between two looks at the listener while no client comes.
 const IDLE_TICK: Duration = Duration::from_millis(20);
+/// After an answer, what the client still sends is read for at most this long and this many
+/// bytes, or until it closes.
+const LINGER: Duration = Duration::from_millis(200);
+const LINGER_BYTES: usize = 64 * 1024;
+
+/// What the main loop hears from the thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event<N> {
+    /// News of the site.
+    News(N),
+    /// A connection was served (dropped when the queue is full).
+    Served { peer: SocketAddr, time: Duration },
+}
 
 /// The routes of a server on its thread.
 pub trait Site: Handler + Send + 'static {
@@ -44,12 +60,14 @@ pub struct Options {
     pub stack_size: usize,
     /// The name of the thread.
     pub name: String,
+    /// Called on the thread as it ends (the firmware logs how much of the stack it used).
+    pub at_end: Option<fn()>,
 }
 
 /// A server running on its own thread. Dropping it stops the server and waits for the thread
 /// (at most [`JOIN_WAIT`]).
 pub struct Link<N> {
-    updates: Receiver<N>,
+    updates: Receiver<Event<N>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     port: u16,
@@ -69,6 +87,9 @@ impl<N: Send + 'static> Link<N> {
             move || {
                 let _worker = worker;
                 run(listener, site, &options, &stop, &sender);
+                if let Some(at_end) = options.at_end {
+                    at_end();
+                }
             }
         })?;
         Ok(Self { updates, stop, thread: Some(thread), port, ended: false })
@@ -79,8 +100,8 @@ impl<N: Send + 'static> Link<N> {
         self.port
     }
 
-    /// The next news, if any came.
-    pub fn poll(&mut self) -> Option<N> {
+    /// The next event, if any came.
+    pub fn poll(&mut self) -> Option<Event<N>> {
         if self.ended {
             return None;
         }
@@ -99,8 +120,8 @@ impl<N: Send + 'static> Link<N> {
         self.ended
     }
 
-    /// Stops the server, waits for its thread, and gives the news not polled yet.
-    pub fn finish(mut self) -> Vec<N> {
+    /// Stops the server, waits for its thread, and gives the events not polled yet.
+    pub fn finish(mut self) -> Vec<Event<N>> {
         worker::stop_and_drain(&self.stop, self.thread.take(), &self.updates, JOIN_WAIT)
     }
 }
@@ -116,10 +137,10 @@ fn run<S: Site>(
     mut site: S,
     options: &Options,
     stop: &Arc<AtomicBool>,
-    news: &Updates<S::News>,
+    news: &Updates<Event<S::News>>,
 ) {
     while !stop.load(Ordering::Relaxed) {
-        let Ok((stream, _)) = listener.accept() else {
+        let Ok((stream, peer)) = listener.accept() else {
             std::thread::sleep(IDLE_TICK);
             continue;
         };
@@ -129,12 +150,16 @@ fn run<S: Site>(
             continue;
         }
         let _ = stream.set_nodelay(true);
+        let started = Instant::now();
         let socket = Socket::new(stream).with_stop(Arc::clone(stop));
         let mut conn = Conn::new(socket).with_budget(options.budget, options.bytes_per_second);
         serve(&mut conn, &mut site);
-        let _ = conn.into_inner().into_inner().shutdown(std::net::Shutdown::Both);
+        let _ = conn.get_ref().stream().shutdown(Shutdown::Write);
+        conn.drain_briefly(LINGER, LINGER_BYTES);
+        let _ = conn.into_inner().into_inner().shutdown(Shutdown::Both);
         for item in site.news() {
-            news.send(item);
+            news.send(Event::News(item));
         }
+        news.offer(Event::Served { peer, time: started.elapsed() });
     }
 }
