@@ -378,7 +378,11 @@ impl<T: Transport> Conn<T> {
     /// [`super::MAX_HEAD`]. The head is taken from the buffer; what follows it (the body, a
     /// pipelined request) stays.
     pub fn read_head(&mut self) -> Result<Head<'_>, HeadError> {
-        let deadline = Instant::now() + self.head_wait;
+        // A head wait too long for the clock is no limit.
+        let deadline = Instant::now().checked_add(self.head_wait);
+        let read_before = self.read;
+        // A peer that sent nothing (an idle keep-alive connection, a probe) is not answered.
+        let silent = |conn: &Self| conn.read == read_before && conn.start == conn.end;
         let mut scanned = 0;
         let len = loop {
             loop {
@@ -402,14 +406,16 @@ impl<T: Transport> Conn<T> {
                     HeadError::TooLarge
                 });
             }
-            let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
-                return Err(HeadError::TimedOut);
+            let left = deadline.map_or(Some(Duration::MAX), |deadline| deadline.checked_duration_since(Instant::now()));
+            let Some(left) = left.filter(|left| !left.is_zero()) else {
+                return Err(if silent(self) { HeadError::Closed } else { HeadError::TimedOut });
             };
             match self.fill_within(left.min(self.stall)) {
                 Ok(_) => {}
                 Err(ConnError::Closed) if self.start == self.end => return Err(HeadError::Closed),
                 Err(ConnError::Closed) => return Err(HeadError::Cut),
                 Err(ConnError::Failed(_)) => return Err(HeadError::Failed),
+                Err(ConnError::Stalled | ConnError::Spent) if silent(self) => return Err(HeadError::Closed),
                 Err(ConnError::Stalled | ConnError::Spent) => return Err(HeadError::TimedOut),
                 Err(ConnError::Full | ConnError::TooLarge) => return Err(HeadError::TooLarge),
             }
