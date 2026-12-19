@@ -4,7 +4,8 @@ use std::io;
 use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
-use paperust_net::http::{Connection, Handler, Request, Response, UploadSink, serve};
+use paperust_net::http::{Handler, Request, Response, UploadSink, serve};
+use paperust_net::http_core::{Conn, Transport};
 
 // A request from the network to the HTTP core: the bytes arrive at once, then the peer closes,
 // so no limit waits. The handler takes every upload and answers every request, so the request
@@ -13,15 +14,16 @@ struct Peer<'a> {
     data: &'a [u8],
 }
 
-impl Connection for Peer<'_> {
+impl Transport for Peer<'_> {
     fn read_within(&mut self, buf: &mut [u8], _wait: Duration) -> io::Result<usize> {
-        let n = self.data.len().min(buf.len());
+        // Small reads, so that every boundary and line lands across reads somewhere.
+        let n = self.data.len().min(buf.len()).min(61);
         buf[..n].copy_from_slice(&self.data[..n]);
         self.data = &self.data[n..];
         Ok(n)
     }
 
-    fn write_all(&mut self, _data: &[u8]) -> io::Result<()> {
+    fn write_within(&mut self, _data: &[u8], _wait: Duration) -> io::Result<()> {
         Ok(())
     }
 }
@@ -54,5 +56,5 @@ impl Handler for Sink {
 }
 
 fuzz_target!(|data: &[u8]| {
-    serve(&mut Peer { data }, &mut Sink::default());
+    serve(&mut Conn::new(Peer { data }), &mut Sink::default());
 });
