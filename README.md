@@ -15,15 +15,24 @@ web file manager on top of the HTTP core is
 
 ## Features
 
-- **HTTP server core** (`http`): an HTTP/1.1 server over any byte stream (`http::Connection`,
-  implemented for `TcpStream`), one request per connection, with query and form arguments and
-  multipart uploads streamed to an `UploadSink`; the application implements `http::Handler`.
+- **HTTP core** (`http_core`): the one HTTP/1.1 layer under the web server, LocalSend, IPP and
+  the Calibre session. `Transport` is the byte stream of one peer with bounded waits
+  (implemented for `TcpStream`, and for `Socket`, which sees a service's stop flag within
+  `STOP_CHECK`); `Conn` buffers it, with a stall limit per read, a wait per write, an optional
+  deadline budget that grows with the bytes moved (`with_budget`) and a cap on the bytes read
+  (`with_read_cap`). `Conn::read_head` reads and checks the request line and header fields as a
+  whole (`parse_head`, framing by RFC 9112: one `Content-Length`, or `Transfer-Encoding:
+  chunked` alone, anything ambiguous refused) and `Body` reads an identity or chunked body
+  (`ChunkDecoder`, decoded in place in the connection's buffer) as slices of that buffer.
+- **Web server** (`http`): on the HTTP core, one request per connection, with query and form
+  arguments and multipart uploads handed to an `UploadSink` in whole slices (the boundary is
+  found with `memchr::memmem`, also across reads); the application implements `http::Handler`.
   `http::read_request` reads a request without answering it, for a server that keeps the
-  connection and answers later with `http::write_response` (a long poll); `http::Budgeted`
-  bounds a whole connection by a deadline that grows with the data moved (writes too, through
-  `Connection::write_within`) and, optionally, the bytes read (`with_read_cap`); a spent
-  budget ends the connection. `Handler::accepts` sees the headers before the body and may
-  refuse the request then, so that no body is read for a client without credentials.
+  connection and answers later with `http::write_response` (a long poll). `Handler::accepts`
+  sees the headers before the body and may refuse the request then, so that no body is read
+  for a client without credentials; `Expect: 100-continue` is answered once it is accepted.
+  `http::server::Link` runs a `Site` (a handler with news for the main loop, such as the files
+  it deleted) on a thread of its own, one connection at a time.
 - **Names and the card** (`names`, `card`): the checks of the names and paths a browser or a
   sender gives, and `card::Card`, which receives a file into a temporary file in the reader's
   data folder (`card::DATA_DIR`) and renames it into place when complete. `card::note_place` and
@@ -47,7 +56,7 @@ web file manager on top of the HTTP core is
 - **mDNS / DNS-SD** responder for one service instance (`mdns`), used to advertise the printer
   as `_ipp._tcp` with the `_universal` subtype.
 - **SNTP** client (`sntp`) for the clock.
-- **Runners** (`calibre::net`, `localsend::net`, `ipp::net`, `sntp`): each service over
+- **Runners** (`http::server`, `calibre::net`, `localsend::net`, `ipp::net`, `sntp`): each service over
   `std::net` sockets on a thread with a stop flag; the main loop polls a `Link` (or steps a
   `Driver`) for updates from a bounded queue of 32, and `workers_running` tells when the card
   can be unmounted. `card::sweep` clears temporary files left by a power loss.
@@ -57,10 +66,36 @@ web file manager on top of the HTTP core is
 Everything from the network is hostile. Every buffer has a fixed bound, most of them those of
 the matching code of PapyriX, and file data streams to the card instead of being held whole.
 
-- HTTP core (`http`): lines and request targets of at most `MAX_LINE_LEN` and `MAX_URI_LEN`
-  (4 KiB), `MAX_QUERY_ARGS` (256) query arguments, `MAX_POST_ARGS` (32) form fields of at most
-  `MAX_POST_ARG_LEN` (16 KiB), multipart boundaries of `MAX_BOUNDARY_LEN` (70), `MAX_LINE_WAIT`
-  (5 s) per line and `MAX_HEADER_WAIT` (10 s) for the request line and all headers together.
+- HTTP core (`http_core`), the same for every service:
+
+  | Limit | Value | Over it |
+  | --- | --- | --- |
+  | Head (request line, fields, blank line), `MAX_HEAD` | 8 KiB | 431 |
+  | Request target, `MAX_TARGET` | 4096 bytes | 414 |
+  | Method, `MAX_METHOD` | 16 bytes | 400 |
+  | Header fields, `MAX_HEADERS` | 64 | 431 |
+  | Whole head, `HEAD_WAIT` | 10 s | connection closed |
+  | One read (a stalled peer), `STALL` | 5 s | connection closed |
+  | One write, `WRITE_WAIT` | 10 s | connection closed |
+  | Chunk size line, `MAX_CHUNK_LINE` | 127 bytes | 400 |
+  | Trailer fields, `MAX_TRAILERS` | 32 | 400 |
+  | Connection buffer, `BUFFER` | 4 KiB, growing to 8 KiB for a head | |
+
+  Only `HTTP/1.1` and `HTTP/1.0`; a bare CR, a control byte in a field, a field name that is
+  not a token, two `Content-Length`s, a `Transfer-Encoding` other than a lone `chunked`, or
+  both framings are refused with 400.
+- Per service: body size, connection budget and keep-alive.
+
+  | Service | Body | Connection | Keep-alive |
+  | --- | --- | --- | --- |
+  | Web (`http`) | form fields 16 KiB (`MAX_POST_ARG_LEN`), url-encoded body 16 KiB, files streamed | budget of the caller (the reader: 30 s plus 1 s per 4 KiB) | no: one request |
+  | LocalSend | JSON 16 KiB; a file exactly its announced size, at most 256 MiB | 120 s, then a closing answer | no: one request |
+  | IPP | `max_job_bytes` (8 MiB by default) plus `ATTRIBUTE_HEADROOM` (64 KiB) of attributes | 120 s | yes: 64 requests (`MAX_REQUESTS`) |
+  | Calibre | messages 1 MiB, books 100 MiB | idle 5 min | (not HTTP) |
+
+- Web server (`http`): `MAX_QUERY_ARGS` (256) query arguments, `MAX_POST_ARGS` (32) form fields,
+  multipart boundaries of `MAX_BOUNDARY_LEN` (70) and part header lines of `MAX_LINE_LEN`
+  (4 KiB).
 - Names and paths (`names`): names of at most `MAX_FILE_NAME_BYTES` (255), paths of at most
   `MAX_FILE_PATH_BYTES` (1023), valid UTF-8, no hidden, `.` or `..` components, backslashes or
   control bytes; `is_safe_web_path` guards every write of every receiver.
@@ -68,14 +103,12 @@ the matching code of PapyriX, and file data streams to the card instead of being
   (100 MiB) in `FILE_CHUNK_SIZE` (4 KiB) pieces, 20 discovery broadcasts 500 ms apart, a session
   ended after 5 minutes without a message (`calibre::net::IDLE_LIMIT`).
 - LocalSend: `MAX_FILES` (16) per session, files of at most `MAX_FILE_BYTES` (256 MiB), a
-  session idle for 60 s expires; request lines and headers of 320 bytes, `HeaderParser::MAX_LINES`
-  (32) headers, chunk lines of 127 bytes, JSON bodies of 16 KiB read to a nesting depth of
-  `MAX_DEPTH` (10); a read that stalls for 2.5 s or a connection longer than 120 s ends.
+  session idle for 60 s expires; request targets of `MAX_TARGET_LEN` (the longest the API has,
+  else 414), JSON bodies read to a nesting depth of `MAX_DEPTH` (10).
 - IPP: pages of at most `MAX_WIDTH_PX` × `MAX_HEIGHT_PX` (2560 × 4096), one row buffer, so
   memory does not depend on page or job size; `ipp::net::MAX_PAGES` (64, as many printouts as
-  the reader's printer screen pages through) pages printed per job, the rest drained; at most
-  64 headers and 64 requests per connection, responses of `RESPONSE_CAP` (4 KiB), a read stall
-  of 2.5 s and 120 s per connection.
+  the reader's printer screen pages through) pages printed per job, the rest drained; responses
+  of `RESPONSE_CAP` (4 KiB).
 - Given a `card::FreeSpace` measure, LocalSend and the printer refuse a file that would leave
   less than `card::FREE_RESERVE` (16 MiB) free on the card.
 - mDNS: packets of at most `MAX_PACKET` (1500 bytes), replies of at most `MAX_REPLY` (512), at
@@ -86,7 +119,8 @@ the matching code of PapyriX, and file data streams to the card instead of being
   to 2100.
 - Passwords (Calibre) stay out of `Debug` output and logs.
 - `unsafe_code = "forbid"` for the whole workspace; there is no `unwrap` or `expect` outside the
-  tests. The HTTP core is fuzzed (see [Fuzzing](#fuzzing)).
+  tests. The head parser, the chunk decoder and the web server are fuzzed (see
+  [Fuzzing](#fuzzing)).
 
 ## Usage
 
@@ -94,8 +128,10 @@ The HTTP core with a handler of one route, on a plain `TcpListener`:
 
 ```rust
 use std::net::TcpListener;
+use std::time::Duration;
 
 use paperust_net::http::{Handler, Request, Response, UploadSink, serve};
+use paperust_net::http_core::Conn;
 
 struct Hello;
 
@@ -119,7 +155,9 @@ impl Handler for Hello {
 fn main() -> std::io::Result<()> {
     let listener = TcpListener::bind("0.0.0.0:8080")?;
     for stream in listener.incoming() {
-        serve(&mut stream?, &mut Hello);
+        // 30 s per connection, plus a second for each 4 KiB moved.
+        let mut conn = Conn::new(stream?).with_budget(Duration::from_secs(30), 4096);
+        serve(&mut conn, &mut Hello);
     }
     Ok(())
 }
@@ -132,7 +170,7 @@ All tools come from the Nix dev shell (`flake.nix`).
 ```sh
 nix develop -c just check     # cargo fmt --check, clippy -D warnings, tests
 nix develop -c just test      # tests only
-nix develop -c just fuzz 60   # fuzz the HTTP core for 60 s (see below)
+nix develop -c just fuzz 60   # fuzz every target for 60 s (see below)
 ```
 
 The other Paperust libraries are git dependencies on `github.com/paperust/*`. To build this
@@ -166,17 +204,26 @@ The Calibre client has no C++ tests: `tests/calibre.rs` replays scripted session
 in-memory transport and compares the replies byte for byte with what the format strings of the C
 client produce. The `*_net.rs` tests run the Calibre, LocalSend, IPP and SNTP runners
 over real sockets on localhost against fake peers (the IPP test also queries the mDNS
-responder, and reads the printouts back with paperust-image). `tests/http.rs` reads requests
-without answering them, answers them later, refuses one before its body, and runs out a
-connection budget (also against a slow client and one that does not read, over real sockets).
+responder, and reads the printouts back with paperust-image). `tests/http_core.rs` holds the
+conformance cases of the HTTP core: request lines and fields, framing, pipelined requests split
+at every byte, oversized and slow heads, chunked bodies however they are split (and their edge
+cases: extensions, trailers, overflowing sizes, truncation). `tests/http.rs` finds a multipart
+boundary split at every offset, aborts a truncated upload, reads requests without answering
+them, answers them later, refuses one before its body, runs out a connection budget (also
+against a slow client and one that does not read, over real sockets), and stops the server
+thread while a client hangs.
 
 ## Fuzzing
 
-`fuzz/` is a separate Cargo workspace for `cargo fuzz`, with one target:
+`fuzz/` is a separate Cargo workspace for `cargo fuzz`, with three targets:
 
-- `http`: arbitrary bytes as a request to `http::serve`, with a handler that takes every upload
-  and answers every request. The routes of the reader's web file manager are fuzzed in
-  [paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
+- `head`: arbitrary bytes as a head, to `http_core::parse_head` and through `Conn::read_head`
+  in pieces of a size the input picks; both must agree.
+- `chunked`: arbitrary bytes as a chunked body, decoded whole, in pieces, and in place through
+  `http_core::Body` over a small buffer; all three must agree.
+- `http`: arbitrary bytes as a request to `http::serve` in small reads, with a handler that
+  takes every upload and answers every request. The routes of the reader's web file manager
+  are fuzzed in [paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
 
 ```sh
 nix develop -c just fuzz         # every target for 300 s
@@ -192,7 +239,8 @@ input. The corpus grows in `fuzz/corpus/<target>` (not committed), findings land
 ## Paperust dependencies
 
 Normal dependency: [paperust-text](https://github.com/paperust/paperust-text) (NFC of file
-names). Dev dependency: [paperust-image](https://github.com/paperust/paperust-image) (reading
+names). Outside Paperust: `memchr` (the multipart boundary search; the firmware already has it
+through `quick-xml` and `serde_json`). Dev dependency: [paperust-image](https://github.com/paperust/paperust-image) (reading
 printouts back in tests).
 
 Used by [paperust](https://github.com/paperust/paperust): paperust-web, the firmware
