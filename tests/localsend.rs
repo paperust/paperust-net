@@ -1,11 +1,11 @@
 //! The cases of `LocalsendTest.cpp`: discovery JSON, session lifecycle, token validation,
 //! filename sanitization, collision naming and the HTTP helpers. One test per C++ block; the
-//! assert messages are the C++ expectation messages.
+//! assert messages are the C++ expectation messages. The blocks of the request line, the header
+//! parser and its framing, the body destination and the reason phrases tested code that the
+//! HTTP core replaced; their cases are in `tests/http_core.rs`.
 
-use paperust_net::localsend::http::{
-    ChunkDecoder, ChunkFeed, HeaderFeed, HeaderParser, MAX_TARGET_LEN, Route, body_dest, match_route,
-    parse_request_line, query_param, reason_phrase,
-};
+use paperust_net::http_core::{ChunkDecoder, ChunkFeed};
+use paperust_net::localsend::http::{MAX_TARGET_LEN, Route, match_route, query_param};
 use paperust_net::localsend::service::{
     IncomingFile, MAX_FILE_BYTES, MAX_FILES, PrepareStatus, Service, make_collision_name, sanitize_file_name,
 };
@@ -319,62 +319,6 @@ fn routes() {
 }
 
 #[test]
-fn request_head() {
-    // The app reuses the request-line buffer for header lines before dispatch: the parsed
-    // method and target must stay valid. A parser that returned slices of the line buffer
-    // would not let the buffer be reused at all.
-    let (method_cap, target_cap) = (8, MAX_TARGET_LEN + 1);
-    let mut line = Vec::from(&b"POST /api/localsend/v2/prepare-upload HTTP/1.1"[..]);
-    let parsed = parse_request_line(&line, method_cap, target_cap).expect("head: request line parses");
-
-    let mut headers = HeaderParser::new();
-    line.clear();
-    line.extend_from_slice(b"Content-Length: 17");
-    assert_eq!(headers.feed(&line), HeaderFeed::More, "head: header line feeds");
-    line.clear();
-    assert_eq!(headers.feed(&line), HeaderFeed::Done, "head: blank line ends headers");
-
-    assert_eq!(match_route(&parsed.method, &parsed.target), Route::PrepareUpload, "head: route survives header reads");
-    assert_eq!(parsed.method, b"POST", "head: method survives header reads");
-    assert_eq!(parsed.target, b"/api/localsend/v2/prepare-upload", "head: target survives header reads");
-    assert!(headers.content_length == 17 && !headers.chunked, "head: headers parse");
-
-    let rejects = |line: &str, target_cap: usize| parse_request_line(line.as_bytes(), method_cap, target_cap).is_none();
-    assert!(rejects("no-spaces-here", target_cap), "head: single token rejected");
-    assert!(rejects(" /leading-space HTTP/1.1", target_cap), "head: empty method rejected");
-    assert!(rejects("POST /missing-version", target_cap), "head: missing version rejected");
-    assert!(rejects("POST /x ", target_cap), "head: empty version token rejected");
-    assert!(rejects("POST  /x HTTP/1.1", target_cap), "head: empty target rejected");
-    assert!(rejects("OPTIONSLONG /x HTTP/1.1", target_cap), "head: overlong method rejected");
-    assert!(rejects("GET /x HTTP/1.1", 2), "head: overlong target rejected");
-}
-
-#[test]
-fn header_lines() {
-    // The header parser reports Done only on the blank terminator line. A full cap without it
-    // is Overflow, which the app answers 400.
-    let mut hp = HeaderParser::new();
-    assert_eq!(hp.feed(b"Content-Length: 123"), HeaderFeed::More, "headers: field");
-    assert_eq!(hp.content_length, 123, "headers: content-length parsed");
-    assert_eq!(hp.feed(b""), HeaderFeed::Done, "headers: blank line completes");
-
-    let mut hp2 = HeaderParser::new();
-    let mut last = HeaderFeed::More;
-    for _ in 0..=HeaderParser::MAX_LINES {
-        last = hp2.feed(b"X-F: y");
-    }
-    assert_eq!(last, HeaderFeed::Overflow, "headers: cap without terminator overflows");
-
-    let mut hp3 = HeaderParser::new();
-    assert!(hp3.feed(b"Transfer-Encoding: chunked") == HeaderFeed::More && hp3.chunked, "headers: chunked detected");
-    let mut hp4 = HeaderParser::new();
-    assert!(
-        hp4.feed(b"Transfer-Encoding: Chunked") == HeaderFeed::More && hp4.chunked,
-        "headers: coding is case-insensitive"
-    );
-}
-
-#[test]
 fn chunked_body() {
     let wire: &[u8] =
         b"4 \t; name = \"a;b\\\"c\" \t; flag; token=value\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: ok\r\n\r\n";
@@ -498,62 +442,6 @@ fn chunked_body() {
         ChunkFeed::Invalid,
         "chunk: trailer line count is bounded"
     );
-}
-
-#[test]
-fn header_framing() {
-    let mut cl = HeaderParser::new();
-    assert!(
-        cl.feed(b"Content-Length: 17") == HeaderFeed::More && cl.content_length == 17 && !cl.invalid,
-        "headers: Content-Length framing remains supported"
-    );
-    assert_eq!(cl.feed(b""), HeaderFeed::Done, "headers: Content-Length terminates");
-
-    let mut ambiguous = HeaderParser::new();
-    ambiguous.feed(b"Content-Length: 17");
-    ambiguous.feed(b"Transfer-Encoding: chunked");
-    assert!(ambiguous.invalid, "headers: ambiguous Content-Length and Transfer-Encoding rejected");
-    let mut malformed = HeaderParser::new();
-    malformed.feed(b"Content-Length: 18446744073709551616");
-    assert!(malformed.invalid, "headers: overflowing Content-Length rejected");
-    let mut reverse_ambiguous = HeaderParser::new();
-    reverse_ambiguous.feed(b"Transfer-Encoding: chunked");
-    reverse_ambiguous.feed(b"Content-Length: 17");
-    assert!(reverse_ambiguous.invalid, "headers: reverse framing ambiguity rejected");
-    let mut duplicate_length = HeaderParser::new();
-    duplicate_length.feed(b"Content-Length: 17");
-    duplicate_length.feed(b"Content-Length: 17");
-    assert!(duplicate_length.invalid, "headers: duplicate Content-Length rejected");
-    let mut unsupported = HeaderParser::new();
-    unsupported.feed(b"Transfer-Encoding: gzip, chunked");
-    assert!(unsupported.invalid, "headers: unsupported transfer coding rejected");
-}
-
-#[test]
-fn body_destination() {
-    // body_dest: accumulate mode appends at the written offset; a full buffer fails instead of
-    // writing out of bounds.
-    let mut buf = [0u8; 16];
-    let dst = body_dest(&mut buf, 0).map(|dst| {
-        dst[0] = 1;
-        dst.len()
-    });
-    assert!(dst == Some(16) && buf[0] == 1, "bodyDest: empty buffer starts at base");
-    let dst = body_dest(&mut buf, 9).map(|dst| {
-        dst[0] = 2;
-        dst.len()
-    });
-    assert!(dst == Some(7) && buf[9] == 2, "bodyDest: offset resumes mid-buffer");
-    assert!(body_dest(&mut buf, 16).is_none(), "bodyDest: full buffer rejected");
-}
-
-#[test]
-fn reason_phrases() {
-    // Reason phrases: a numeric status must never ship with a wrong phrase.
-    assert_eq!(reason_phrase(200), "OK", "reason: 200");
-    assert_eq!(reason_phrase(404), "Not Found", "reason: 404");
-    assert_eq!(reason_phrase(409), "Conflict", "reason: 409");
-    assert_eq!(reason_phrase(599), "OK", "reason: unknown falls back");
 }
 
 #[test]
@@ -747,9 +635,6 @@ fn c_string_inputs_end_at_nul() {
     assert_eq!(match_route(b"GET", b"/api/localsend/v2/info\0junk"), Route::Info);
     assert_eq!(query_param(b"/x?a=1\0&b=2", b"b", 80), None);
     assert_eq!(sanitize_file_name(b"evil.txt\0.epub", 160).as_deref(), Some(&b"evil.txt"[..]));
-    let mut headers = HeaderParser::new();
-    headers.feed(b"Content-Length: 5\0junk");
-    assert!(headers.content_length == 5 && !headers.invalid);
 }
 
 #[test]

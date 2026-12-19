@@ -192,16 +192,18 @@ fn hostile_requests_are_refused_and_bounded() {
     let link = Link::start(options(&root, &udp, &clock)).unwrap();
     let address = (Ipv4Addr::LOCALHOST, link.port());
 
-    // An endless request line: the connection is dropped without an answer.
+    // A target longer than any of the API's, and one longer than the HTTP core takes.
     let long = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(1000));
-    assert_eq!(request(address, long.as_bytes()).0, 0);
+    assert_eq!(request(address, long.as_bytes()).0, 414);
+    let endless = format!("GET /{} HTTP/1.1\r\n\r\n", "a".repeat(10_000));
+    assert_eq!(request(address, endless.as_bytes()).0, 414);
     // Too many headers.
     let mut many = "GET /api/localsend/v2/info HTTP/1.1\r\n".to_string();
-    for i in 0..40 {
+    for i in 0..=paperust_net::http_core::MAX_HEADERS {
         many.push_str(&format!("X-{i}: y\r\n"));
     }
     many.push_str("\r\n");
-    assert_eq!(request(address, many.as_bytes()).0, 400);
+    assert_eq!(request(address, many.as_bytes()).0, 431);
     // Framing: both lengths, chunked where only uploads take it, a body over 16 KiB.
     let both =
         b"POST /api/localsend/v2/prepare-upload HTTP/1.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}";
