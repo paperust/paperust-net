@@ -9,6 +9,7 @@
 pub mod server;
 
 use std::io;
+use std::time::{Duration, Instant};
 
 use memchr::memmem::Finder;
 
@@ -26,6 +27,9 @@ pub const MAX_POST_ARG_LEN: usize = 16384;
 pub const MAX_MULTIPART_SKIP_LINES: usize = 64;
 /// Longest multipart boundary (RFC 2046).
 pub const MAX_BOUNDARY_LEN: usize = 70;
+/// The headers of a form part and the value of a field must come within this long, so a client
+/// trickling them cannot hold the server; a file's data is bounded by the connection's budget.
+pub const MAX_PART_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -427,12 +431,15 @@ fn read_form<T: Transport, H: Handler>(
         let Ok(line) = form_line(body, MAX_LINE_LEN) else { return false };
         if line.len() > 19 && starts_with_ignore_case(&line, b"Content-Disposition") {
             skipped = 0;
+            let started = Instant::now();
+            let late = || started.elapsed() > MAX_PART_WAIT;
             let name = disposition_param(&line, b"name").unwrap_or_default();
             let file_name = disposition_param(&line, b"filename");
             // Part headers up to the blank line.
             let mut headers = 0;
             loop {
                 match form_line(body, MAX_LINE_LEN) {
+                    _ if late() => return false,
                     Ok(header) if header.is_empty() => break,
                     Ok(_) if headers < MAX_MULTIPART_SKIP_LINES => headers += 1,
                     _ => return false,
@@ -443,7 +450,7 @@ fn read_form<T: Transport, H: Handler>(
                     let mut value = Vec::new();
                     let more = part_data(body, &finder, |data| {
                         value.extend_from_slice(data);
-                        value.len() <= MAX_POST_ARG_LEN
+                        value.len() <= MAX_POST_ARG_LEN && !late()
                     });
                     if more.is_none() || fields.len() >= MAX_POST_ARGS {
                         return false;
