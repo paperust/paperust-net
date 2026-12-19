@@ -74,8 +74,8 @@ the matching code of PapyriX, and file data streams to the card instead of being
   | Request target, `MAX_TARGET` | 4096 bytes | 414 |
   | Method, `MAX_METHOD` | 16 bytes | 400 |
   | Header fields, `MAX_HEADERS` | 64 | 431 |
-  | Whole head, `HEAD_WAIT` | 10 s | connection closed |
-  | One read (a stalled peer), `STALL` | 5 s | connection closed |
+  | Whole head, `HEAD_WAIT` | 5 s | 408 |
+  | One read (a stalled peer), `STALL` | 5 s | 408 in the head, else connection closed |
   | One write, `WRITE_WAIT` | 10 s | connection closed |
   | Chunk size line, `MAX_CHUNK_LINE` | 127 bytes | 400 |
   | Trailer fields, `MAX_TRAILERS` | 32 | 400 |
@@ -94,8 +94,8 @@ the matching code of PapyriX, and file data streams to the card instead of being
   | Calibre | messages 1 MiB, books 100 MiB | idle 5 min | (not HTTP) |
 
 - Web server (`http`): `MAX_QUERY_ARGS` (256) query arguments, `MAX_POST_ARGS` (32) form fields,
-  multipart boundaries of `MAX_BOUNDARY_LEN` (70) and part header lines of `MAX_LINE_LEN`
-  (4 KiB).
+  multipart boundaries of `MAX_BOUNDARY_LEN` (70), part header lines of `MAX_LINE_LEN`
+  (4 KiB), and `MAX_PART_WAIT` (5 s) for the headers of a part and the value of a field.
 - Names and paths (`names`): names of at most `MAX_FILE_NAME_BYTES` (255), paths of at most
   `MAX_FILE_PATH_BYTES` (1023), valid UTF-8, no hidden, `.` or `..` components, backslashes or
   control bytes; `is_safe_web_path` guards every write of every receiver.
@@ -208,7 +208,7 @@ responder, and reads the printouts back with paperust-image). `tests/http_core.r
 conformance cases of the HTTP core: request lines and fields, framing, pipelined requests split
 at every byte, oversized and slow heads, chunked bodies however they are split (and their edge
 cases: extensions, trailers, overflowing sizes, truncation). `tests/http.rs` finds a multipart
-boundary split at every offset, aborts a truncated upload, reads requests without answering
+boundary split at every offset, aborts a truncated upload, cuts off a trickled form, reads requests without answering
 them, answers them later, refuses one before its body, runs out a connection budget (also
 against a slow client and one that does not read, over real sockets), and stops the server
 thread while a client hangs.

@@ -41,8 +41,9 @@ pub const MAX_METHOD: usize = 16;
 /// The most header fields of a head; more is answered 431.
 pub const MAX_HEADERS: usize = 64;
 /// The time for a whole head, from the first read on: a client sending it byte by byte is cut
-/// off (answered 408).
-pub const HEAD_WAIT: Duration = Duration::from_secs(10);
+/// off (answered 408). A head comes in one or two packets; a slow-loris client holds a
+/// one-at-a-time server no longer than a stalled read does.
+pub const HEAD_WAIT: Duration = Duration::from_secs(5);
 /// A read that gets nothing for this long ends the connection.
 pub const STALL: Duration = Duration::from_secs(5);
 /// A write the peer does not take for this long ends the connection.

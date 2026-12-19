@@ -165,7 +165,7 @@ fn half_request(request: &[u8]) -> (std::net::TcpStream, std::net::TcpStream) {
 #[test]
 fn a_spent_budget_ends_the_reading_of_a_slow_request_at_once() {
     // Headers that never end, and a body that never comes: with the budget spent the reader
-    // gives up then, not after its own timeouts of 5 and 10 s (spinning meanwhile).
+    // gives up then, not after its stall and head waits of 5 s (spinning meanwhile).
     for request in [&b"GET / HTTP/1.1\r\nHost: dev\r\n"[..], b"POST /f HTTP/1.1\r\nContent-Length: 1000\r\n\r\nab"] {
         let (_client, server) = half_request(request);
         let mut budgeted = Conn::new(server).with_budget(Duration::from_millis(300), 1_000_000);
@@ -545,4 +545,52 @@ fn the_server_thread_serves_tells_and_stops_while_a_client_hangs() {
     assert!(link.finish().is_empty());
     assert!(started.elapsed() < JOIN_WAIT, "{:?}", started.elapsed());
     assert!(paperust_net::workers_running() <= before);
+}
+
+/// A client that sends `start` at once, then `then` over and over, a byte every 10 ms.
+struct Dribble {
+    start: Vec<u8>,
+    then: &'static [u8],
+    sent: usize,
+    output: Vec<u8>,
+}
+
+impl Transport for Dribble {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
+        if let Some(rest) = self.start.get(self.sent..).filter(|rest| !rest.is_empty()) {
+            let n = rest.len().min(buf.len());
+            buf[..n].copy_from_slice(&rest[..n]);
+            self.sent += n;
+            return Ok(n);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        buf[0] = self.then[(self.sent - self.start.len()) % self.then.len()];
+        self.sent += 1;
+        Ok(1)
+    }
+
+    fn write_within(&mut self, data: &[u8], _: Duration) -> io::Result<()> {
+        self.output.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_trickled_form_field_is_cut_off_at_the_part_wait() {
+    use paperust_net::http::MAX_PART_WAIT;
+    let start = b"POST /up HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 100000\r\n\r\n\
+        --b\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\n";
+    for then in [&b"\r\n"[..], b"X-Slow: x\r\n"] {
+        let mut start = start.to_vec();
+        if then != b"\r\n" {
+            // Headers of the part that never end.
+            start.truncate(start.len() - 2);
+        }
+        let mut conn = Conn::new(Dribble { start, then, sent: 0, output: Vec::new() });
+        let started = std::time::Instant::now();
+        assert!(read_request(&mut conn, &mut Files::default()).is_none());
+        let took = started.elapsed();
+        assert!(took >= MAX_PART_WAIT && took < MAX_PART_WAIT * 2, "{took:?}");
+        assert!(conn.get_ref().output.is_empty(), "a broken form gets no answer");
+    }
 }
