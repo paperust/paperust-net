@@ -12,13 +12,13 @@ check:
 test:
     cargo test --workspace
 
-fuzz_targets := "http"
+fuzz_targets := "http head chunked"
 
 # cargo-fuzz wants nightly; RUSTC_BOOTSTRAP lets the stable rustc of the dev shell take its flags.
 # Without a sanitizer: the crate has no unsafe code, the fuzzer looks for panics, hangs and
 # memory growth (rss_limit_mb; libFuzzer checks single allocations only under a sanitizer).
 # Findings land in fuzz/artifacts/<target>, logs in fuzz/logs.
-# Fuzz the HTTP core for SECONDS (`just fuzz 60`).
+# Fuzz the HTTP server, the head parser and the chunk decoder for SECONDS (`just fuzz 60`).
 fuzz seconds="300" *targets=fuzz_targets:
     #!/usr/bin/env sh
     set -e

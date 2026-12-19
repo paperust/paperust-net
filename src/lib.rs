@@ -8,6 +8,7 @@
 pub mod calibre;
 pub mod card;
 pub mod http;
+pub mod http_core;
 pub mod ipp;
 pub mod localsend;
 pub mod mdns;
