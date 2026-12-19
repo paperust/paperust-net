@@ -227,19 +227,20 @@ fn hostile_clients_are_cut_off() {
     let root = card("hostile");
     let link = Link::start(options(&root)).unwrap();
     let port = link.port();
-    // A body that stops coming: a read gets 2.5 s, then the connection ends.
+    // A body that stops coming: a read gets the core's stall (5 s), then the connection ends.
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     let job = print_job(1, "image/urf", &urf_page(16, 8));
     let head =
         format!("POST /ipp/print HTTP/1.1\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\n\r\n", job.len());
     stream.write_all(head.as_bytes()).unwrap();
     stream.write_all(&job[..job.len() / 2]).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
     let started = Instant::now();
     let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
     let waited = started.elapsed();
-    assert!(waited >= Duration::from_secs(2) && waited < Duration::from_secs(5), "cut off after the stall: {waited:?}");
+    let stall = paperust_net::http_core::STALL;
+    assert!(waited >= stall - Duration::from_millis(200) && waited < stall * 2, "cut off after the stall: {waited:?}");
     // Not IPP, a huge length, garbage.
     let get = {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
@@ -292,7 +293,7 @@ fn the_printer_is_found_over_mdns() {
     };
     assert!(has(&answer, b"\x08Paperust\x04_ipp"));
 
-    // While a client is served (its body stalls for 2.5 s), queries are still answered.
+    // While a client is served (its body stalls), queries are still answered.
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, link.port())).unwrap();
     let job = print_job(1, "image/urf", &urf_page(16, 8));
     let head =

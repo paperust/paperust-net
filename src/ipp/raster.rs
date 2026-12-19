@@ -8,7 +8,7 @@
 
 use super::be_u32;
 use super::proto;
-use super::transport::{BodyReader, Transport};
+use crate::http_core::{Body, Transport};
 
 /// `PageSink`: the consumer of decoded raster pages. Rows arrive top to bottom as 8-bit gray
 /// (255 = white); the decoder has already converted the color. `repeat_count >= 1` counts the
@@ -111,12 +111,7 @@ impl<P: PageSink> RasterDecoder<P> {
     /// decoded; the caller drains the rest. An `expected_sync` of 0 auto-senses; otherwise the
     /// document must open with that sync word, so a declared format must match the body
     /// (RFC 8011).
-    pub fn decode<T: Transport>(
-        &mut self,
-        body: &mut BodyReader<'_, T>,
-        max_pages: u32,
-        expected_sync: u32,
-    ) -> DecodeResult {
+    pub fn decode<T: Transport>(&mut self, body: &mut Body<'_, T>, max_pages: u32, expected_sync: u32) -> DecodeResult {
         // No page may decode.
         if max_pages == 0 {
             return DecodeResult::FormatError;
@@ -143,7 +138,7 @@ impl<P: PageSink> RasterDecoder<P> {
         }
     }
 
-    fn decode_urf<T: Transport>(&mut self, body: &mut BodyReader<'_, T>, max_pages: u32) -> DecodeResult {
+    fn decode_urf<T: Transport>(&mut self, body: &mut Body<'_, T>, max_pages: u32) -> DecodeResult {
         // "UNIR" already consumed; the rest of the file header is "AST\0" + u32 page count.
         let mut rest = [0u8; 8];
         if !body.read_exact(&mut rest) {
@@ -209,7 +204,7 @@ impl<P: PageSink> RasterDecoder<P> {
         DecodeResult::Ok
     }
 
-    fn decode_pwg<T: Transport>(&mut self, body: &mut BodyReader<'_, T>, max_pages: u32) -> DecodeResult {
+    fn decode_pwg<T: Transport>(&mut self, body: &mut Body<'_, T>, max_pages: u32) -> DecodeResult {
         // Pages follow until the body ends.
         for p in 0..max_pages {
             // Probe one byte to detect the end of the stream cleanly.
@@ -264,7 +259,7 @@ impl<P: PageSink> RasterDecoder<P> {
     }
 
     /// `decodePage`: one page of PackBits rows.
-    fn decode_page<T: Transport>(&mut self, body: &mut BodyReader<'_, T>, page: Page) -> DecodeResult {
+    fn decode_page<T: Transport>(&mut self, body: &mut Body<'_, T>, page: Page) -> DecodeResult {
         let Page { width, height, bytes_per_pixel, white_is_ff, dpi, index: page_index } = page;
         // Both bounds guard against decompression bombs. Line RLE repeats one encoded row up
         // to 256 times; an oversized height would block the only firmware task long past any
@@ -285,7 +280,7 @@ impl<P: PageSink> RasterDecoder<P> {
         let mut rows_done = 0u32;
         let mut fail = DecodeResult::Ok;
         // A short read is a transport error, or a sink abort when the body cap ended it.
-        let short_read = |body: &BodyReader<'_, T>| {
+        let short_read = |body: &Body<'_, T>| {
             if body.exceeded_cap() { DecodeResult::SinkAbort } else { DecodeResult::TransportError }
         };
 
@@ -370,7 +365,7 @@ impl<P: PageSink> RasterDecoder<P> {
 }
 
 /// `skipRemainder`: reads and discards `len` bytes.
-fn skip_remainder<T: Transport>(body: &mut BodyReader<'_, T>, mut len: usize) -> bool {
+fn skip_remainder<T: Transport>(body: &mut Body<'_, T>, mut len: usize) -> bool {
     let mut scratch = [0u8; 128];
     while len > 0 {
         let chunk = len.min(scratch.len());
