@@ -299,3 +299,37 @@ fn the_chunk_decoder_decodes_in_place() {
     assert_eq!((step.status, step.used, step.produced), (ChunkFeed::Complete, size, 67));
     assert_eq!(&wire[64..67], b"end");
 }
+
+/// A peer that sends `data`, then nothing, without closing.
+struct Quiet {
+    data: Vec<u8>,
+}
+
+impl Transport for Quiet {
+    fn read_within(&mut self, buf: &mut [u8], _wait: Duration) -> io::Result<usize> {
+        if self.data.is_empty() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        let n = self.data.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.data[..n]);
+        self.data.drain(..n);
+        Ok(n)
+    }
+
+    fn write_within(&mut self, _data: &[u8], _wait: Duration) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_peer_that_sends_nothing_is_closed_without_an_answer() {
+    let error = |wire: &[u8]| {
+        Conn::new(Quiet { data: wire.to_vec() }).with_stall(Duration::from_millis(5)).read_head().unwrap_err()
+    };
+    assert_eq!(error(b""), HeadError::Closed, "an idle connection");
+    assert_eq!(error(b"G"), HeadError::TimedOut, "a head begun");
+    assert_eq!(error(b"\r\n"), HeadError::TimedOut, "even blank lines are bytes");
+    let mut conn = Conn::new(Quiet { data: b"GET / HTTP/1.1\r\n\r\n".to_vec() }).with_stall(Duration::from_millis(5));
+    assert!(conn.read_head().is_ok());
+    assert_eq!(conn.read_head().unwrap_err(), HeadError::Closed, "idle after a keep-alive request");
+}
