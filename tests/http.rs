@@ -512,13 +512,21 @@ impl paperust_net::http::server::Site for Counting {
     }
 }
 
+/// Set by the end hook of the server thread in the test below.
+static ENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[test]
 fn the_server_thread_serves_tells_and_stops_while_a_client_hangs() {
-    use paperust_net::http::server::{JOIN_WAIT, Link, Options};
+    use paperust_net::http::server::{Event, JOIN_WAIT, Link, Options};
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let options =
-        Options { budget: Duration::from_secs(30), bytes_per_second: 4096, stack_size: 64 * 1024, name: "web".into() };
+    let options = Options {
+        budget: Duration::from_secs(30),
+        bytes_per_second: 4096,
+        stack_size: 64 * 1024,
+        name: "web".into(),
+        at_end: Some(|| ENDED.store(true, std::sync::atomic::Ordering::Relaxed)),
+    };
     let before = paperust_net::workers_running();
     let mut link = Link::start(listener, Counting::default(), options).unwrap();
     let address = ("127.0.0.1", link.port());
@@ -530,19 +538,27 @@ fn the_server_thread_serves_tells_and_stops_while_a_client_hangs() {
     client.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.ends_with("/up 3000"), "{answer}");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut news = Vec::new();
-    while news.len() < 2 && std::time::Instant::now() < deadline {
-        news.extend(link.poll());
+    let (mut news, mut served) = (Vec::new(), Vec::new());
+    while (news.len() < 2 || served.is_empty()) && std::time::Instant::now() < deadline {
+        news.extend(link.poll().into_iter().filter_map(|event| match event {
+            Event::News(news) => Some(news),
+            Event::Served { peer, .. } => {
+                served.push(peer);
+                None
+            }
+        }));
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(news, [703, 3000]);
+    assert_eq!(served, [client.local_addr().unwrap()], "the connection is noted for the log");
 
     // A client that sends half a head holds the thread; a stop still ends it at once.
     let mut hanging = std::net::TcpStream::connect(address).unwrap();
     hanging.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").unwrap();
     std::thread::sleep(Duration::from_millis(100));
     let started = std::time::Instant::now();
-    assert!(link.finish().is_empty());
+    assert!(link.finish().iter().all(|event| matches!(event, Event::Served { .. })));
+    assert!(ENDED.load(std::sync::atomic::Ordering::Relaxed), "the end hook ran on the thread");
     assert!(started.elapsed() < JOIN_WAIT, "{:?}", started.elapsed());
     assert!(paperust_net::workers_running() <= before);
 }
@@ -593,4 +609,95 @@ fn a_trickled_form_field_is_cut_off_at_the_part_wait() {
         assert!(took >= MAX_PART_WAIT && took < MAX_PART_WAIT * 2, "{took:?}");
         assert!(conn.get_ref().output.is_empty(), "a broken form gets no answer");
     }
+}
+
+#[test]
+fn the_boundary_is_found_by_its_name() {
+    let form = b"--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n1\r\n--b--\r\n";
+    for content_type in [
+        "multipart/form-data; boundary=b",
+        "multipart/form-data; BOUNDARY=\"b\"; charset=utf-8",
+        "multipart/form-data; charset=a=b; boundary = b ",
+    ] {
+        let mut raw =
+            format!("POST /f HTTP/1.1\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n", form.len())
+                .into_bytes();
+        raw.extend_from_slice(form);
+        let request = read_request(&mut Client::new(&raw), &mut Files::default());
+        assert_eq!(
+            request.and_then(|request| request.arg("x").map(<[u8]>::to_vec)).as_deref(),
+            Some(&b"1"[..]),
+            "{content_type}"
+        );
+    }
+    let mut missing =
+        Client::new(b"POST /f HTTP/1.1\r\nContent-Type: multipart/form-data; charset=b\r\nContent-Length: 1\r\n\r\nx");
+    assert!(read_request(&mut missing, &mut Files::default()).is_none());
+    assert!(missing.get_ref().output.starts_with(b"HTTP/1.1 400 "));
+}
+
+#[test]
+fn form_fields_past_the_limit_are_ignored() {
+    use paperust_net::http::MAX_POST_ARGS;
+    let mut form = Vec::new();
+    for i in 0..MAX_POST_ARGS + 5 {
+        form.extend_from_slice(
+            format!("--b\r\nContent-Disposition: form-data; name=\"f{i}\"\r\n\r\n{i}\r\n").as_bytes(),
+        );
+    }
+    form.extend_from_slice(b"--b--\r\n");
+    let mut raw = format!(
+        "POST /f?q=1 HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n",
+        form.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(&form);
+    let request = read_request(&mut Client::new(&raw), &mut Files::default()).expect("the request is read");
+    assert_eq!(request.args.len(), MAX_POST_ARGS);
+    assert_eq!(request.arg("f0"), Some(&b"0"[..]));
+    assert_eq!(request.arg(&format!("f{}", MAX_POST_ARGS - 1)), Some(format!("{}", MAX_POST_ARGS - 1).as_bytes()));
+    assert_eq!(request.arg("q"), None, "no room left for the query");
+}
+
+/// A client whose service starts stopping once `stop_at` bytes were read.
+struct Stopping {
+    input: Vec<u8>,
+    at: usize,
+    stop_at: usize,
+}
+
+impl Transport for Stopping {
+    fn read_within(&mut self, buf: &mut [u8], _: Duration) -> io::Result<usize> {
+        let n = (self.input.len() - self.at).min(buf.len()).min(1000);
+        buf[..n].copy_from_slice(&self.input[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+
+    fn write_within(&mut self, _: &[u8], _: Duration) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.at >= self.stop_at
+    }
+}
+
+#[test]
+fn a_stopping_service_writes_nothing_more_of_an_upload() {
+    let file = vec![b'x'; 100_000];
+    let mut body = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n".to_vec();
+    body.extend_from_slice(&file);
+    body.extend_from_slice(b"\r\n--b--\r\n");
+    let mut input = format!(
+        "POST /up HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    input.extend_from_slice(&body);
+    let mut conn = Conn::new(Stopping { input, at: 0, stop_at: 20_000 });
+    let mut sink = Counting::default();
+    assert!(read_request(&mut conn, &mut sink).is_none(), "the form breaks off");
+    assert!(sink.received <= 20_000, "{} bytes written after the stop", sink.received);
+    assert!(sink.finished.is_empty(), "the upload did not end");
 }

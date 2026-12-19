@@ -32,7 +32,12 @@ web file manager on top of the HTTP core is
   sees the headers before the body and may refuse the request then, so that no body is read
   for a client without credentials; `Expect: 100-continue` is answered once it is accepted.
   `http::server::Link` runs a `Site` (a handler with news for the main loop, such as the files
-  it deleted) on a thread of its own, one connection at a time.
+  it deleted) on a thread of its own, one connection at a time; the main loop polls its news
+  and a note of each connection served (`Event::Served`, the peer and the time, for a log).
+  After each answer the thread closes its side and reads what the client still sends for up
+  to 200 ms, so that the answer is not lost to a reset; a stopping service writes nothing
+  more of an upload (`Transport::is_stopped`); a hook (`Options::at_end`) runs on the thread
+  as it ends. A connection on which the peer sent nothing is closed without an answer.
 - **Names and the card** (`names`, `card`): the checks of the names and paths a browser or a
   sender gives, and `card::Card`, which receives a file into a temporary file in the reader's
   data folder (`card::DATA_DIR`) and renames it into place when complete. `card::note_place` and
@@ -89,11 +94,12 @@ the matching code of PapyriX, and file data streams to the card instead of being
   | Service | Body | Connection | Keep-alive |
   | --- | --- | --- | --- |
   | Web (`http`) | form fields 16 KiB (`MAX_POST_ARG_LEN`), url-encoded body 16 KiB, files streamed | budget of the caller (the reader: 30 s plus 1 s per 4 KiB) | no: one request |
-  | LocalSend | JSON 16 KiB; a file exactly its announced size, at most 256 MiB | 120 s, then a closing answer | no: one request |
+  | LocalSend | JSON 16 KiB; a file of exactly its announced size, at most 256 MiB | 120 s | no: one request |
   | IPP | `max_job_bytes` (8 MiB by default) plus `ATTRIBUTE_HEADROOM` (64 KiB) of attributes | 120 s | yes: 64 requests (`MAX_REQUESTS`) |
   | Calibre | messages 1 MiB, books 100 MiB | idle 5 min | (not HTTP) |
 
-- Web server (`http`): `MAX_QUERY_ARGS` (256) query arguments, `MAX_POST_ARGS` (32) form fields,
+- Web server (`http`): `MAX_QUERY_ARGS` (256) query arguments, `MAX_POST_ARGS` (32) form fields
+  (later ones are read past and ignored), the `boundary` parameter found by its name,
   multipart boundaries of `MAX_BOUNDARY_LEN` (70), part header lines of `MAX_LINE_LEN`
   (4 KiB), and `MAX_PART_WAIT` (5 s) for the headers of a part and the value of a field.
 - Names and paths (`names`): names of at most `MAX_FILE_NAME_BYTES` (255), paths of at most
@@ -208,8 +214,9 @@ responder, and reads the printouts back with paperust-image). `tests/http_core.r
 conformance cases of the HTTP core: request lines and fields, framing, pipelined requests split
 at every byte, oversized and slow heads, chunked bodies however they are split (and their edge
 cases: extensions, trailers, overflowing sizes, truncation). `tests/http.rs` finds a multipart
-boundary split at every offset, aborts a truncated upload, cuts off a trickled form, reads requests without answering
-them, answers them later, refuses one before its body, runs out a connection budget (also
+boundary split at every offset, aborts a truncated upload, cuts off a trickled form, finds the
+boundary by its name, ignores form fields past the limit, writes nothing more of an upload once
+its service stops, reads requests without answering them, answers them later, refuses one before its body, runs out a connection budget (also
 against a slow client and one that does not read, over real sockets), and stops the server
 thread while a client hangs.
 
