@@ -6,15 +6,17 @@
 //! the main loop polls [`Link::poll`] for [`Update`]s and drops the [`Link`] to stop it, which
 //! waits for the thread (at most [`JOIN_WAIT`]).
 //!
-//! Everything from the network is hostile. Lines are bounded (request line and headers 320
-//! bytes, 32 headers), control bodies to 16 KiB, a connection to 120 s until its file body is
-//! validated, any read to a 2.5 s stall; file names go through the core's sanitizer and then
+//! Everything from the network is hostile. The head has the HTTP core's limits
+//! ([`crate::http_core::MAX_HEAD`], [`crate::http_core::MAX_HEADERS`]), the target at most
+//! [`MAX_TARGET_LEN`], control bodies 16 KiB, a connection 120 s until its file body is
+//! validated, any read the core's stall ([`crate::http_core::STALL`]); file names go through the
+//! core's sanitizer and then
 //! [`crate::names::is_safe_web_path`] ([`Card`]); a file arrives in a temporary file and takes
 //! its place in the receive folder only when complete; uploads are bound to the session, the
 //! file token and the sender's address by the core.
 
-use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -22,13 +24,11 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use super::http::{
-    ChunkDecoder, ChunkFeed, HeaderFeed, HeaderParser, MAX_TARGET_LEN, Route, match_route, parse_request_line,
-    query_param, reason_phrase,
-};
+use super::http::{MAX_TARGET_LEN, Route, match_route, query_param};
 use super::json::{Prepare, parse_prepare};
 use super::service::{IncomingFile, MAX_FILES, PrepareStatus, Service, make_collision_name};
 use crate::card::{Card, FreeSpace};
+use crate::http_core::{Body, Conn, Framing, Socket, reason};
 use crate::worker::{self, Updates, Worker};
 
 /// `LOCALSEND_PORT`: HTTP and multicast.
@@ -40,13 +40,11 @@ pub const ALIAS: &str = "Paperust";
 /// `RECEIVE_DIR`: where received files go, from the card's root.
 pub const RECEIVE_DIR: &str = "/received";
 /// The longest a stopped receiver runs on: every wait is cut into slices this long.
-pub const STOP_CHECK: Duration = Duration::from_millis(100);
+pub const STOP_CHECK: Duration = crate::http_core::STOP_CHECK;
 /// Dropping a [`Link`] waits this long for its thread.
 pub const JOIN_WAIT: Duration = Duration::from_secs(2);
 /// `JSON_BODY_CAP`: prepare-upload and register bodies.
 const JSON_BODY_CAP: u64 = 16 * 1024;
-/// `CLIENT_READ_TIMEOUT_MS`: a read that gets nothing for this long ends the connection.
-const READ_STALL: Duration = Duration::from_millis(2500);
 /// `CONNECTION_BUDGET_MS`: a connection gets this long, until its file body is validated.
 const CONNECTION_BUDGET: Duration = Duration::from_secs(120);
 /// A reply that cannot go out for this long ends the connection.
@@ -56,10 +54,6 @@ const STOPPED_WRITE_WAIT: Duration = Duration::from_millis(500);
 /// `ANNOUNCE_INTERVAL_MS` and `ANNOUNCE_COUNT`.
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(3);
 const ANNOUNCE_COUNT: u8 = 3;
-/// `REQUEST_LINE_CAP`: request and header lines, terminator included.
-const LINE_CAP: usize = 320;
-/// The method buffer (`method[8]`).
-const METHOD_CAP: usize = 8;
 /// The announce and info documents (`char body[384]`).
 const DOCUMENT_CAP: usize = 384;
 /// `resp[3 * 1024]`.
@@ -67,8 +61,6 @@ const PREPARE_RESPONSE_CAP: usize = 3 * 1024;
 /// `relName[160]`, and the collision indexes tried (`index > 99`).
 const NAME_CAP: usize = 160;
 const MAX_COLLISION: i32 = 99;
-/// The size of reads and of the chunk decoder's output.
-const IO_CHUNK: usize = 4096;
 /// The wait between two looks at the sockets while nothing happens.
 const IDLE_TICK: Duration = Duration::from_millis(20);
 /// Progress is reported at most this often.
@@ -142,176 +134,41 @@ fn shown(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).chars().filter(|c| !c.is_control()).collect()
 }
 
-/// A client connection: reads through a buffer, each wait sliced so the stop flag is seen.
-struct Client<'a> {
-    stream: TcpStream,
-    stop: &'a AtomicBool,
-    buf: Vec<u8>,
-    start: usize,
-    end: usize,
-    started: Instant,
-    /// The connection budget applies (until a file body is validated).
-    budgeted: bool,
+/// A client connection: the HTTP core's, over a socket that sees the stop flag.
+type Client<'a> = Conn<Socket<'a>>;
+
+/// `sendEmpty`.
+fn empty(client: &mut Client<'_>, code: u16) {
+    let head = format!("HTTP/1.1 {code} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", reason(code));
+    let _ = client.write_all(head.as_bytes());
 }
 
-impl Client<'_> {
-    /// Reads more into the buffer: false at the end of the stream, on an error, a stall, the
-    /// budget, or a stop.
-    fn fill(&mut self) -> bool {
-        if self.start > 0 {
-            self.buf.copy_within(self.start..self.end, 0);
-            self.end -= self.start;
-            self.start = 0;
-        }
-        if self.end >= self.buf.len() {
-            return false;
-        }
-        let stall = Instant::now() + READ_STALL;
-        loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return false;
-            }
-            if self.budgeted && self.started.elapsed() >= CONNECTION_BUDGET {
-                return false;
-            }
-            let left = stall.saturating_duration_since(Instant::now());
-            if self.stream.set_read_timeout(Some(left.clamp(Duration::from_millis(1), STOP_CHECK))).is_err() {
-                return false;
-            }
-            let Some(room) = self.buf.get_mut(self.end..) else { return false };
-            match self.stream.read(room) {
-                Ok(0) => return false,
-                Ok(n) => {
-                    self.end += n.min(room.len());
-                    return true;
+/// `sendJson`.
+fn json(client: &mut Client<'_>, code: u16, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        reason(code),
+        body.len()
+    );
+    if client.write_all(head.as_bytes()).is_ok() {
+        let _ = client.write_all(body);
+    }
+}
+
+/// Hands the whole `body` to `sink` piece by piece; false when it does not all come, its
+/// framing fails or `sink` refuses a piece.
+fn stream_body(body: &mut Body<'_, Socket<'_>>, mut sink: impl FnMut(&[u8]) -> bool) -> bool {
+    loop {
+        match body.fill_buf() {
+            Ok([]) => return body.is_done(),
+            Ok(piece) => {
+                if !sink(piece) {
+                    return false;
                 }
-                Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
-                    if Instant::now() >= stall {
-                        return false;
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => return false,
+                let count = piece.len();
+                body.consume(count);
             }
-        }
-    }
-
-    fn pending(&self) -> &[u8] {
-        self.buf.get(self.start..self.end).unwrap_or_default()
-    }
-
-    /// One line without its CRLF; `None` past `cap - 1` bytes (`readLine`).
-    fn line(&mut self, cap: usize) -> Option<Vec<u8>> {
-        let mut scanned = 0;
-        loop {
-            if let Some(at) = self.pending().iter().skip(scanned).position(|byte| *byte == b'\n') {
-                let at = scanned + at;
-                let mut line = self.pending().get(..at)?.to_vec();
-                self.start += at + 1;
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                return (line.len() + 1 < cap).then_some(line);
-            }
-            scanned = self.pending().len();
-            if scanned + 1 >= cap || !self.fill() {
-                return None;
-            }
-        }
-    }
-
-    /// Exactly `len` bytes of body, handed to `sink` piece by piece; false when they do not
-    /// all come or `sink` refuses one.
-    fn body(&mut self, len: u64, mut sink: impl FnMut(&[u8]) -> bool) -> bool {
-        let mut left = len;
-        while left > 0 {
-            if self.pending().is_empty() && !self.fill() {
-                return false;
-            }
-            let take = self.pending().len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            let Some(piece) = self.buf.get(self.start..self.start + take) else { return false };
-            if !sink(piece) {
-                return false;
-            }
-            self.start += take;
-            left -= take as u64;
-        }
-        true
-    }
-
-    /// A chunked body of exactly `expected` decoded bytes, handed to `sink`.
-    fn chunked(&mut self, expected: u64, mut sink: impl FnMut(&[u8]) -> bool) -> bool {
-        let mut decoder = ChunkDecoder::new(expected);
-        let mut out = vec![0u8; IO_CHUNK];
-        loop {
-            if self.pending().is_empty() && !self.fill() {
-                return false;
-            }
-            let step = decoder.feed(self.buf.get(self.start..self.end).unwrap_or_default(), &mut out);
-            self.start += step.used;
-            if step.produced > 0 && !sink(out.get(..step.produced).unwrap_or_default()) {
-                return false;
-            }
-            match step.status {
-                ChunkFeed::Complete => return true,
-                ChunkFeed::Invalid => return false,
-                // Nothing taken: the input holds less than the decoder needs.
-                ChunkFeed::NeedInput if step.used == 0 && step.produced == 0 => {
-                    if !self.fill() {
-                        return false;
-                    }
-                }
-                ChunkFeed::NeedInput => {}
-            }
-        }
-    }
-
-    /// Writes `data` in waits of [`STOP_CHECK`]: [`WRITE_WAIT`] in all, or
-    /// [`STOPPED_WRITE_WAIT`] from a stop on.
-    fn write_all(&mut self, mut data: &[u8]) -> bool {
-        let mut deadline = Instant::now() + WRITE_WAIT;
-        let mut stopped = false;
-        while !data.is_empty() {
-            if !stopped && self.stop.load(Ordering::Relaxed) {
-                stopped = true;
-                deadline = deadline.min(Instant::now() + STOPPED_WRITE_WAIT);
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            if self.stream.set_write_timeout(Some(left.min(STOP_CHECK))).is_err() {
-                return false;
-            }
-            match self.stream.write(data) {
-                Ok(0) => return false,
-                Ok(n) => data = data.get(n..).unwrap_or_default(),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                    ) => {}
-                Err(_) => return false,
-            }
-        }
-        true
-    }
-
-    /// `sendEmpty`.
-    fn empty(&mut self, code: u16) {
-        let head = format!("HTTP/1.1 {code} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", reason_phrase(code));
-        self.write_all(head.as_bytes());
-    }
-
-    /// `sendJson`.
-    fn json(&mut self, code: u16, body: &[u8]) {
-        let head = format!(
-            "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            reason_phrase(code),
-            body.len()
-        );
-        if self.write_all(head.as_bytes()) {
-            self.write_all(body);
+            Err(_) => return false,
         }
     }
 }
@@ -371,21 +228,12 @@ impl Server {
         while !self.stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((stream, SocketAddr::V4(peer))) => {
-                    let started = Instant::now();
-                    let stop = Arc::clone(&self.stop);
-                    let mut client = Client {
-                        stream,
-                        stop: &stop,
-                        buf: vec![0u8; IO_CHUNK],
-                        start: 0,
-                        end: 0,
-                        started,
-                        budgeted: true,
-                    };
-                    let _ = client.stream.set_nonblocking(false);
-                    let _ = client.stream.set_nodelay(true);
+                    let _ = stream.set_nodelay(true);
+                    let socket =
+                        Socket::new(stream).with_stop(Arc::clone(&self.stop)).with_stop_grace(STOPPED_WRITE_WAIT);
+                    let mut client = Conn::new(socket).with_budget(CONNECTION_BUDGET, 0).with_write_wait(WRITE_WAIT);
                     self.serve(&mut client, &peer.ip().to_string());
-                    let _ = client.stream.shutdown(std::net::Shutdown::Both);
+                    let _ = client.into_inner().into_inner().shutdown(std::net::Shutdown::Both);
                     // The next sender may be waiting in the backlog: no idle wait.
                     continue;
                 }
@@ -405,69 +253,72 @@ impl Server {
 
     /// `serveClient`.
     fn serve(&mut self, client: &mut Client<'_>, client_ip: &str) {
-        let Some(line) = client.line(LINE_CAP) else { return };
-        let Some(request) = parse_request_line(&line, METHOD_CAP, MAX_TARGET_LEN + 1) else { return };
-        let mut headers = HeaderParser::new();
-        loop {
-            let Some(line) = client.line(LINE_CAP) else { return };
-            match headers.feed(&line) {
-                HeaderFeed::Done => break,
-                HeaderFeed::More => {}
-                HeaderFeed::Overflow => return client.empty(400),
+        let head = match client.read_head() {
+            Ok(head) => head,
+            Err(error) => {
+                if let Some(status) = error.status() {
+                    empty(client, status);
+                }
+                return;
             }
+        };
+        if head.target.len() > MAX_TARGET_LEN {
+            return empty(client, 414);
         }
-        if headers.invalid {
-            return client.empty(400);
-        }
-        let route = match_route(&request.method, &request.target);
-        if headers.chunked && route != Route::Upload {
-            return client.empty(400);
+        let route = match_route(head.method, head.target);
+        let (target, framing) = (head.target.to_vec(), head.framing);
+        let length = match framing {
+            Framing::Length(length) => length,
+            Framing::None | Framing::Chunked => 0,
+        };
+        if framing == Framing::Chunked && route != Route::Upload {
+            return empty(client, 400);
         }
         match route {
             Route::Register => {
-                if headers.content_length > JSON_BODY_CAP {
-                    return client.empty(400);
+                if length > JSON_BODY_CAP {
+                    return empty(client, 400);
                 }
-                if !client.body(headers.content_length, |_| true) {
+                if !stream_body(&mut Body::new(client, framing, JSON_BODY_CAP), |_| true) {
                     return;
                 }
                 self.info(client);
             }
-            Route::PrepareUpload => self.prepare(client, headers.content_length, client_ip),
-            Route::Upload => self.upload(client, &request.target, &headers, client_ip),
+            Route::PrepareUpload => self.prepare(client, framing, length, client_ip),
+            Route::Upload => self.upload(client, &target, framing, client_ip),
             Route::Cancel => {
-                if let Some(session) = query_param(&request.target, b"sessionId", 17) {
+                if let Some(session) = query_param(&target, b"sessionId", 17) {
                     self.service.cancel(&session, client_ip);
                 }
-                client.empty(200);
+                empty(client, 200);
             }
             Route::Info => self.info(client),
-            Route::Unknown => client.empty(404),
+            Route::Unknown => empty(client, 404),
         }
     }
 
     fn info(&self, client: &mut Client<'_>) {
         match self.service.build_info(DOCUMENT_CAP) {
-            Some(info) => client.json(200, &info),
-            None => client.empty(500),
+            Some(info) => json(client, 200, &info),
+            None => empty(client, 500),
         }
     }
 
     /// `handlePrepareUpload`.
-    fn prepare(&mut self, client: &mut Client<'_>, length: u64, client_ip: &str) {
+    fn prepare(&mut self, client: &mut Client<'_>, framing: Framing, length: u64, client_ip: &str) {
         if length == 0 || length > JSON_BODY_CAP {
-            return client.empty(400);
+            return empty(client, 400);
         }
         let mut body = Vec::new();
-        if !client.body(length, |piece| {
+        if !stream_body(&mut Body::new(client, framing, JSON_BODY_CAP), |piece| {
             body.extend_from_slice(piece);
             true
         }) {
             return;
         }
         let offers = match parse_prepare(&body, MAX_FILES) {
-            Prepare::Invalid => return client.empty(400),
-            Prepare::Files(offers) if offers.is_empty() => return client.empty(204),
+            Prepare::Invalid => return empty(client, 400),
+            Prepare::Files(offers) if offers.is_empty() => return empty(client, 204),
             Prepare::Files(offers) => offers,
         };
         // Files the card has no room for are left out, as the core leaves out those over its
@@ -475,7 +326,7 @@ impl Server {
         let offered = offers.len();
         let offers: Vec<_> = offers.into_iter().filter(|offer| self.card.fits(offer.size)).collect();
         if offers.is_empty() && offered > 0 {
-            return client.empty(400);
+            return empty(client, 400);
         }
         let files: Vec<IncomingFile<'_>> = offers
             .iter()
@@ -483,14 +334,14 @@ impl Server {
             .collect();
         let now = self.now_ms();
         match self.service.prepare_upload(&files, now, client_ip) {
-            PrepareStatus::NoFiles => client.empty(204),
-            PrepareStatus::Invalid => client.empty(400),
-            PrepareStatus::Busy => client.empty(409),
+            PrepareStatus::NoFiles => empty(client, 204),
+            PrepareStatus::Invalid => empty(client, 400),
+            PrepareStatus::Busy => empty(client, 409),
             PrepareStatus::Ok => match self.service.build_prepare_response(PREPARE_RESPONSE_CAP) {
-                Some(response) => client.json(200, &response),
+                Some(response) => json(client, 200, &response),
                 None => {
                     self.service.end_session();
-                    client.empty(500);
+                    empty(client, 500);
                 }
             },
         }
@@ -512,33 +363,38 @@ impl Server {
     }
 
     /// `handleUpload`.
-    fn upload(&mut self, client: &mut Client<'_>, target: &[u8], headers: &HeaderParser, client_ip: &str) {
+    fn upload(&mut self, client: &mut Client<'_>, target: &[u8], framing: Framing, client_ip: &str) {
         let params = (
             query_param(target, b"sessionId", 17),
             query_param(target, b"fileId", 65),
             query_param(target, b"token", 17),
         );
-        let (Some(session), Some(file_id), Some(token)) = params else { return client.empty(400) };
+        let (Some(session), Some(file_id), Some(token)) = params else { return empty(client, 400) };
         let now = self.now_ms();
         let Some(entry) = self.service.validate_upload(&session, &file_id, &token, now, client_ip) else {
-            return client.empty(403);
+            return empty(client, 403);
         };
         let (id, name, size) = (entry.id.clone(), entry.file_name.clone(), entry.size);
-        if !headers.chunked && headers.content_length != size {
-            return client.empty(400);
+        let length_ok = match framing {
+            Framing::Chunked => true,
+            Framing::Length(length) => length == size,
+            Framing::None => size == 0,
+        };
+        if !length_ok {
+            return empty(client, 400);
         }
         // The room may have gone since the prepare.
         if !self.card.fits(size) {
-            return client.empty(500);
+            return empty(client, 500);
         }
         // A validated file body has no overall budget, only the stall limit and a stop.
-        client.budgeted = false;
+        client.clear_budget();
 
-        let Some((path, shown_name)) = self.free_path(&name) else { return client.empty(500) };
-        let Ok(file) = self.card.resolve(path.as_bytes()) else { return client.empty(500) };
+        let Some((path, shown_name)) = self.free_path(&name) else { return empty(client, 500) };
+        let Ok(file) = self.card.resolve(path.as_bytes()) else { return empty(client, 500) };
         let folder_made = file.parent().is_some_and(|folder| std::fs::create_dir_all(folder).is_ok());
         let incoming = if folder_made { self.card.incoming(path.as_bytes(), "localsend").ok() } else { None };
-        let Some(mut incoming) = incoming else { return client.empty(500) };
+        let Some(mut incoming) = incoming else { return empty(client, 500) };
 
         let shown_name = shown(shown_name.as_bytes());
         self.send(Update::Receiving { name: shown_name.clone(), received: 0, total: size });
@@ -556,7 +412,7 @@ impl Server {
             }
             true
         };
-        let read = if headers.chunked { client.chunked(size, &mut sink) } else { client.body(size, &mut sink) };
+        let read = stream_body(&mut Body::exact(client, framing, size), &mut sink);
         // A partial file is not a received file: drop it before telling the reader, so the
         // temporary file is gone by the time `Dropped` arrives.
         let kept = if read && written == size {
@@ -567,12 +423,12 @@ impl Server {
         };
         if !kept {
             self.send(Update::Dropped);
-            return client.empty(500);
+            return empty(client, 500);
         }
         let now = self.now_ms();
         self.service.mark_received(&id, now);
         self.send(Update::Received { path, name: shown_name });
-        client.empty(200);
+        empty(client, 200);
     }
 }
 
