@@ -58,8 +58,21 @@ web file manager on top of the HTTP core is
   staged (no room) makes the job print nothing; a page that cannot take its place keeps the
   pages before it and drops the rest, and the update lists the pages kept (`PrintFailed` if
   none).
-- **mDNS / DNS-SD** responder for one service instance (`mdns`), used to advertise the printer
-  as `_ipp._tcp` with the `_universal` subtype.
+- **mDNS / DNS-SD** responder (`mdns`, RFC 6762 and 6763): one responder on port 5353 for the
+  host name (`paperust.local`: an A record and an NSEC that says there is no other address) and
+  a registry of services, each one instance of a type with subtypes and TXT entries (the web
+  server as `_http._tcp`, the printer as `_ipp._tcp` with the `_universal` subtype, from
+  `ipp::net::advertisement`). `mdns::wire` is the packet codec; `mdns::Responder` is the
+  protocol without sockets (packets and the time in, packets to send out): it probes its names
+  three times, 250 ms apart, renames a name another device has (`paperust-2.local`,
+  `Paperust (2)`), settles simultaneous probes by the tiebreak of RFC 6762, 8.2, announces
+  twice, a second apart, probes again on a conflicting record seen later, answers with
+  known-answer suppression (at once for unique records and unicast questions, after 20 to
+  120 ms when a shared record is in the answer; legacy resolvers get their id and questions
+  back), and says goodbye (TTL 0) for a removed service and when it stops. `mdns::Advertiser`
+  runs it on a non-blocking `std::net` socket stepped by the owner's loop. Not done: holding an
+  answer back for known answers that span several packets (TC), duplicate answer suppression,
+  IPv6.
 - **SNTP** client (`sntp`) for the clock.
 - **Runners** (`http::server`, `calibre::net`, `localsend::net`, `ipp::net`, `sntp`): each service over
   `std::net` sockets on a thread with a stop flag; the main loop polls a `Link` (or steps a
@@ -117,16 +130,23 @@ the matching code of PapyriX, and file data streams to the card instead of being
   of `RESPONSE_CAP` (4 KiB).
 - Given a `card::FreeSpace` measure, LocalSend and the printer refuse a file that would leave
   less than `card::FREE_RESERVE` (16 MiB) free on the card.
-- mDNS: packets of at most `MAX_PACKET` (1500 bytes), replies of at most `MAX_REPLY` (512), at
-  most 16 compression pointers and 16 questions; packets from outside the device's subnet are
-  ignored.
+- mDNS: packets read of at most `MAX_PACKET` (1500 bytes), names of at most 255 bytes through
+  at most 16 compression pointers, each pointing strictly back; at most 16 questions and 48
+  records of a packet kept; replies of at most `wire::MAX_PACKET_OUT` (1400 bytes), 512 to a
+  legacy resolver; at most 8 answers waiting and 4 services; packets from outside the device's
+  subnet are ignored, so the responder cannot be made to send to a third party.
 - SNTP: at most two addresses per server, 3 s per address, `TOTAL_WAIT` (10 s) in all; an answer
   counts only with our own transmit timestamp echoed, a stratum of 1 to 15 and a time from 2025
   to 2100.
 - Passwords (Calibre) stay out of `Debug` output and logs.
+- Tokens, ids and nonces (LocalSend sessions and tokens, the Calibre and printer uuids, the
+  SNTP nonce, the names of backups) come from `fill_random`: the system's generator through
+  `getrandom`, which is `esp_fill_random` under ESP-IDF, truly random on the ESP32 family while
+  the radio is on, which is when the services run. A failing generator panics rather than give
+  guessable tokens; no supported system has one that can fail.
 - `unsafe_code = "forbid"` for the whole workspace; there is no `unwrap` or `expect` outside the
-  tests. The head parser, the chunk decoder and the web server are fuzzed (see
-  [Fuzzing](#fuzzing)).
+  tests. The head parser, the chunk decoder, the web server and the mDNS responder are fuzzed
+  (see [Fuzzing](#fuzzing)).
 
 ## Usage
 
@@ -209,8 +229,12 @@ PapyriX, one Rust test per C++ block, with the C++ expectation messages:
 The Calibre client has no C++ tests: `tests/calibre.rs` replays scripted sessions through an
 in-memory transport and compares the replies byte for byte with what the format strings of the C
 client produce. The `*_net.rs` tests run the Calibre, LocalSend, IPP and SNTP runners
-over real sockets on localhost against fake peers (the IPP test also queries the mDNS
-responder, and reads the printouts back with paperust-image). `tests/http_core.rs` holds the
+over real sockets on localhost against fake peers (the IPP test reads the printouts back with
+paperust-image). `tests/mdns.rs` runs the responder on a clock it moves: probes, renames after
+a conflict while probing and after one later, the tiebreak, announcements, answers (browsing,
+subtypes, the type list, unicast and legacy questions, NSEC for AAAA, known answers),
+goodbyes, and the queries of macOS, Windows, Android and Avahi as their resolvers form them,
+then over a socket on loopback. `tests/http_core.rs` holds the
 conformance cases of the HTTP core: request lines and fields, framing, pipelined requests split
 at every byte, oversized and slow heads, chunked bodies however they are split (and their edge
 cases: extensions, trailers, overflowing sizes, truncation). `tests/http.rs` finds a multipart
@@ -222,7 +246,7 @@ thread while a client hangs.
 
 ## Fuzzing
 
-`fuzz/` is a separate Cargo workspace for `cargo fuzz`, with three targets:
+`fuzz/` is a separate Cargo workspace for `cargo fuzz`, with four targets:
 
 - `head`: arbitrary bytes as a head, to `http_core::parse_head` and through `Conn::read_head`
   in pieces of a size the input picks; both must agree.
@@ -231,6 +255,9 @@ thread while a client hangs.
 - `http`: arbitrary bytes as a request to `http::serve` in small reads, with a handler that
   takes every upload and answers every request. The routes of the reader's web file manager
   are fuzzed in [paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
+- `mdns`: arbitrary bytes as an mDNS packet, parsed, then given to a responder that owns its
+  names as a query or a response, from the group's port and from a legacy resolver; whatever
+  it sends must parse and stay within its limit.
 
 ```sh
 nix develop -c just fuzz         # every target for 300 s

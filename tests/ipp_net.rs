@@ -1,15 +1,15 @@
 //! The IPP printer over real sockets on localhost: a fake client sends URF and PWG jobs over
-//! HTTP, and asks for the printer over mDNS; printouts land in a temporary card.
+//! HTTP; printouts land in a temporary card. Its mDNS advertisement is tested in `mdns.rs`.
 
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use paperust_net::card::{FREE_RESERVE, FreeSpace};
-use paperust_net::ipp::net::{Advertising, Driver, Link, Options, Update};
+use paperust_net::ipp::net::{Driver, Link, Options, Update};
 use paperust_net::ipp::proto;
 
 fn card(name: &str) -> PathBuf {
@@ -19,12 +19,10 @@ fn card(name: &str) -> PathBuf {
     root
 }
 
-/// A printer on loopback with a 16 x 8 page, without mDNS.
+/// A printer on loopback with a 16 x 8 page.
 fn options(root: &Path) -> Options {
     let mut options = Options::new(root, Ipv4Addr::LOCALHOST);
     options.listen = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0);
-    options.netmask = Ipv4Addr::new(255, 0, 0, 0);
-    options.advertising = None;
     options.uuid = "5c01d201-4102-4a03-8b04-05069c3af00d".into();
     options.page_width = 16;
     options.page_height = 8;
@@ -261,69 +259,6 @@ fn hostile_clients_are_cut_off() {
     drop(stream);
     assert!(post(port, &print_job(2, "image/urf", &urf_page(16, 8)), false).is_some(), "still serving");
     drop(link);
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-#[test]
-fn the_printer_is_found_over_mdns() {
-    let root = card("mdns");
-    let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let std::net::SocketAddr::V4(group) = client.local_addr().unwrap() else { unreachable!() };
-    let mut options = options(&root);
-    options.advertising = Some(Advertising { bind: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), interface: None, group });
-    let link = Link::start(options).unwrap();
-    let mut buf = [0u8; 1500];
-    // The announcement: every record, the TXT record among them.
-    let len = client.recv(&mut buf).unwrap();
-    let announcement = &buf[..len];
-    let has = |packet: &[u8], needle: &[u8]| packet.windows(needle.len()).any(|window| window == needle);
-    assert!(has(announcement, b"\x08Paperust\x04_ipp\x04_tcp\x05local\x00"));
-    assert!(has(announcement, b"\x0a_universal\x04_sub"));
-    assert!(has(announcement, b"URF=V1.4,W8,SRGB24,CP1,RS300,DM1"));
-    assert!(has(announcement, b"UUID=5c01d201-4102-4a03-8b04-05069c3af00d"));
-    assert!(has(announcement, &link.port().to_be_bytes()));
-    // A legacy query for the service is answered to the asker.
-    let mut query = vec![0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    query.extend_from_slice(b"\x04_ipp\x04_tcp\x05local\x00\x00\x0c\x00\x01");
-    client.send_to(&query, (Ipv4Addr::LOCALHOST, link.mdns_port().unwrap())).unwrap();
-    let answer = loop {
-        let len = client.recv(&mut buf).unwrap();
-        if buf[..2] == [0x12, 0x34] {
-            break buf[..len].to_vec();
-        }
-    };
-    assert!(has(&answer, b"\x08Paperust\x04_ipp"));
-
-    // While a client is served (its body stalls), queries are still answered.
-    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, link.port())).unwrap();
-    let job = print_job(1, "image/urf", &urf_page(16, 8));
-    let head =
-        format!("POST /ipp/print HTTP/1.1\r\nContent-Type: application/ipp\r\nContent-Length: {}\r\n\r\n", job.len());
-    stream.write_all(head.as_bytes()).unwrap();
-    stream.write_all(&job[..20]).unwrap();
-    std::thread::sleep(Duration::from_millis(300));
-    query[1] = 0x35;
-    let asked = Instant::now();
-    client.send_to(&query, (Ipv4Addr::LOCALHOST, link.mdns_port().unwrap())).unwrap();
-    loop {
-        let len = client.recv(&mut buf).unwrap();
-        if buf[..2] == [0x12, 0x35] {
-            assert!(has(&buf[..len], b"\x08Paperust\x04_ipp"));
-            break;
-        }
-    }
-    assert!(asked.elapsed() < Duration::from_secs(1), "answered during the job: {:?}", asked.elapsed());
-    drop(stream);
-    // Stopping says goodbye: the records again, with TTL 0.
-    drop(link);
-    let goodbye = loop {
-        let len = client.recv(&mut buf).unwrap();
-        if buf[..2] == [0, 0] && has(&buf[..len], b"\x00\x00\x00\x00\x00\x04\x7f\x00\x00\x01") {
-            break true;
-        }
-    };
-    assert!(goodbye);
     std::fs::remove_dir_all(&root).unwrap();
 }
 
