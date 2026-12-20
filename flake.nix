@@ -13,8 +13,10 @@
           packages = with pkgs; [
             cargo rustc clippy rustfmt rust-analyzer
             just
-            # Fuzzing of the HTTP server (fuzz/, `just fuzz`); runs on this stable rustc, see justfile.
+            # Fuzzing of the network parsers (fuzz/, `just fuzz`); runs on this stable rustc,
+            # see justfile; python3 writes the seeds (fuzz/seeds.py).
             cargo-fuzz
+            python3
           ];
           RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
         };
