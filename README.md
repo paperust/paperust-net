@@ -148,8 +148,7 @@ the matching code of PapyriX, and file data streams to the card instead of being
   the radio is on, which is when the services run. A failing generator panics rather than give
   guessable tokens; no supported system has one that can fail.
 - `unsafe_code = "forbid"` for the whole workspace; there is no `unwrap` or `expect` outside the
-  tests. The head parser, the chunk decoder, the web server and the mDNS responder are fuzzed
-  (see [Fuzzing](#fuzzing)).
+  tests. Every parser of bytes from the network is fuzzed (see [Fuzzing](#fuzzing)).
 
 ## Usage
 
@@ -199,7 +198,7 @@ All tools come from the Nix dev shell (`flake.nix`).
 ```sh
 nix develop -c just check     # cargo fmt --check, clippy -D warnings, tests
 nix develop -c just test      # tests only
-nix develop -c just fuzz 60   # fuzz every target for 60 s (see below)
+nix develop -c just fuzz-all 60  # fuzz every target for 60 s (see below)
 ```
 
 The other Paperust libraries are git dependencies on `github.com/paperust/*`. To build this
@@ -249,20 +248,46 @@ thread while a client hangs.
 
 ## Fuzzing
 
-`fuzz/` is a separate Cargo workspace for `cargo fuzz`, with four targets:
+`fuzz/` is a separate Cargo workspace for `cargo fuzz`, with a target for every parser of bytes
+from the network. Most read their input in pieces of a size its first byte picks, and check that
+the pieces change nothing.
 
-- `head`: arbitrary bytes as a head, to `http_core::parse_head` and through `Conn::read_head`
-  in pieces of a size the input picks; both must agree.
+- `head`: arbitrary bytes as a head, to `http_core::parse_head` and through `Conn::read_head`;
+  both must agree.
 - `chunked`: arbitrary bytes as a chunked body, decoded whole, in pieces, and in place through
   `http_core::Body` over a small buffer; all three must agree.
 - `http`: arbitrary bytes as a request to `http::serve` in small reads, with a handler that
-  takes every upload and answers every request. The routes of the reader's web file manager
-  are fuzzed in [paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
+  takes every upload and answers every request: the request line, the headers, the query and
+  the multipart forms. The routes of the reader's web file manager are fuzzed in
+  [paperust-web](https://github.com/paperust/paperust/tree/main/crates/paperust-web).
 - `mdns`: arbitrary bytes as an mDNS packet, parsed, then given to a responder that owns its
   names as a query or a response, from the group's port and from a legacy resolver; whatever
   it sends must parse and stay within its limit.
+- `ipp`: arbitrary bytes as HTTP requests to the printer (`ipp::http::HttpConnection`): the
+  attributes, then URF or PWG raster through the scaler. Every row must land in the letterbox
+  of the page, every page must end, and every IPP response must parse again.
+- `ipp_attributes`: arbitrary bytes to `ipp::parser::parse`: the fields stay within their
+  buffers and the document is left unread; a request the response writer encodes from the input
+  must parse back to its fields.
+- `raster`: arbitrary bytes to `ipp::raster::RasterDecoder`: every page begins and ends once,
+  rows have its width and no page gets more rows than its height; a gray page from the input,
+  encoded as URF by the target, must decode to its rows.
+- `localsend_json`: arbitrary bytes to `localsend::json::parse_prepare`: a cap keeps a prefix of
+  the entries, and the entries written back as JSON (escaped in several ways) read the same.
+- `localsend_query`: arbitrary bytes as a request target to `localsend::http`: values fit their
+  buffers, and a value percent-encoded into a target reads back the same.
+- `calibre`: arbitrary bytes as what Calibre sends to a `calibre::session::Session` over an
+  in-memory card: every reply is a well-formed message, every file opened is closed and lies in
+  the books folder, and a book told arrived whole.
+- `calibre_json`: arbitrary bytes to the key search of `calibre::json`, the `lpaths` of a
+  deletion, the escape of an error text, the book metadata and the discovery answer.
+- `sntp`: arbitrary bytes as an SNTP answer: a time taken is in range; an answer built with every
+  check met gives the time it carries, and only for its nonce.
+- `names`: arbitrary bytes as a name and a path from a browser: a name prepared prepares to
+  itself, a path prepared is safe, and a valid name appended to it makes a safe path.
 
 ```sh
+nix develop -c just fuzz-all 120 # every target for 120 s
 nix develop -c just fuzz         # every target for 300 s
 nix develop -c just fuzz 60 http # named targets for 60 s
 ```
@@ -270,8 +295,10 @@ nix develop -c just fuzz 60 http # named targets for 60 s
 The recipe runs the targets in parallel on the stable `rustc` of the dev shell
 (`RUSTC_BOOTSTRAP=1`) without a sanitizer (`-s none`): the crate has no `unsafe` code, so the
 fuzzer looks for panics, hangs and memory growth, with `-rss_limit_mb=256` and `-timeout=10` per
-input. The corpus grows in `fuzz/corpus/<target>` (not committed), findings land in
-`fuzz/artifacts/<target>` and logs in `fuzz/logs`.
+input. `fuzz/seeds.py` writes seeds made from the test vectors to `fuzz/seeds/<target>`; the
+corpus grows in `fuzz/corpus/<target>` (neither is committed), findings land in
+`fuzz/artifacts/<target>` and logs in `fuzz/logs`. Once CI runs, it is to run `just fuzz-all`
+with a short budget.
 
 ## Paperust dependencies
 
