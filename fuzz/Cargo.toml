@@ -46,3 +46,66 @@ path = "fuzz_targets/mdns.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ipp"
+path = "fuzz_targets/ipp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipp_attributes"
+path = "fuzz_targets/ipp_attributes.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "raster"
+path = "fuzz_targets/raster.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "localsend_json"
+path = "fuzz_targets/localsend_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "localsend_query"
+path = "fuzz_targets/localsend_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "calibre"
+path = "fuzz_targets/calibre.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "calibre_json"
+path = "fuzz_targets/calibre_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sntp"
+path = "fuzz_targets/sntp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
