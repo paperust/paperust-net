@@ -525,6 +525,21 @@ impl Responder {
         entry.life = Life::probing(due);
     }
 
+    /// The names we own (the host, the instances) that the authority section of `message`
+    /// claims: a probe that conflicts with us.
+    fn probed_own_names(&self, message: &Message) -> Vec<Name> {
+        if message.authority.is_empty() {
+            return Vec::new();
+        }
+        let host = self.host_name().filter(|_| self.host_life.owned());
+        let instances =
+            self.entries.iter().filter(|entry| entry.life.owned()).filter_map(|entry| self.instance_name(entry));
+        host.into_iter()
+            .chain(instances)
+            .filter(|name| message.authority.iter().any(|record| record.name == *name))
+            .collect()
+    }
+
     /// Answers the questions of a query about names we own, leaving out the answers the
     /// asker already knows (RFC 6762, 7.1).
     fn answer(&mut self, message: &Message, from: SocketAddr, now: Instant) {
@@ -544,9 +559,12 @@ impl Responder {
         dedup(&mut additional);
         additional.retain(|record| !known(record) && !answers.iter().any(|answer| answer.same(record)));
         let unicast = legacy || message.questions.iter().all(|question| question.unicast);
-        // A probe (records in the authority section) is answered at once whatever was sent.
-        if !unicast && message.authority.is_empty() {
-            answers.retain(|record| !self.multicast_recently(record, now));
+        // A probe for a name we own is defended at once whatever was sent (RFC 6762, 6, 8.1):
+        // only the answers of that name. Anything else, a "probe" for other names included,
+        // waits out the one multicast a second.
+        if !unicast {
+            let defended = self.probed_own_names(message);
+            answers.retain(|record| defended.contains(&record.name) || !self.multicast_recently(record, now));
             additional.retain(|record| !self.multicast_recently(record, now));
         }
         if answers.is_empty() {

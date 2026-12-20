@@ -611,6 +611,39 @@ fn a_record_is_multicast_at_most_once_a_second() {
 }
 
 #[test]
+fn only_a_probe_for_our_own_name_skips_the_rate_limit() {
+    let mut bench = Bench::new(zeros);
+    bench.responder.add(web(), bench.now);
+    bench.settle();
+    let asked = query(&[("paperust.local", TYPE_A, false)], &[]);
+    assert_eq!(bench.ask_quickly(&asked, peer(PORT)).len(), 1);
+    // "Probes" that claim other names: rate-limited like any query, however many come.
+    let fake = |claimed: &str, browse: bool| {
+        let mut probe = Writer::new(0, 0, MAX_PACKET_OUT);
+        probe.question(&Question { name: name("paperust.local"), kind: TYPE_A, class: CLASS_IN, unicast: false });
+        if browse {
+            let kind = TYPE_PTR;
+            probe.question(&Question { name: name("_http._tcp.local"), kind, class: CLASS_IN, unicast: false });
+        }
+        probe.record(Section::Authority, &a(claimed, [192, 168, 4, 77]), None);
+        probe.finish()
+    };
+    let mut answers = 0;
+    for index in 0..20 {
+        answers += bench.ask_quickly(&fake(&format!("other-{index}.local"), false), peer(PORT)).len();
+    }
+    assert_eq!(answers, 4, "20 fake probes over 4 s: one answer a second");
+    bench.ask_quickly(&query(&[("_http._tcp.local", TYPE_PTR, false)], &[]), peer(PORT));
+    // A probe that conflicts with the host name: defended at once, with that name's answers
+    // only; the browse answer asked alongside still waits.
+    let sent = bench.ask_quickly(&fake("paperust.local", true), peer(PORT));
+    assert_eq!((sent.len(), sent[0].1.to), (1, None));
+    let message = parse(&sent[0].1);
+    assert!(message.answers.iter().all(|record| record.name == name("paperust.local")), "{message:?}");
+    assert!(message.additional.iter().all(|record| record.name != name("paperust.local")));
+}
+
+#[test]
 fn removing_a_service_drops_only_its_waiting_answers() {
     let mut bench = Bench::new(zeros);
     bench.responder.add(web(), bench.now);
