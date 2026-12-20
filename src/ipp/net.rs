@@ -169,35 +169,18 @@ pub fn print_sequence(name: &str) -> Option<u32> {
 }
 
 /// The 1-bit BMP of a page (`saveFramebufferAsBmp`): `bits` holds `height` rows of
-/// `row_bytes`, MSB first, set = black; the palette is 0 black, 1 white, rows bottom-up.
+/// `row_bytes`, MSB first, set = black. The header is paperust-image's, as the reader's own
+/// converted pictures have it: top-down rows, palette entry 0 black and 1 white.
 fn bmp(bits: &[u8], width: i32, height: i32) -> Option<Vec<u8>> {
     let row_bytes = usize::try_from(width).ok()?.div_ceil(8);
-    let padded = (row_bytes + 3) & !3;
+    let padded = paperust_image::row_size(usize::try_from(width).ok()?, 1);
     let rows = usize::try_from(height).ok()?;
     if padded > MAX_BMP_ROW || bits.len() != row_bytes * rows {
         return None;
     }
-    let pixel_bytes = u32::try_from(padded * rows).ok()?;
-    let file_size = 14 + 40 + 8 + pixel_bytes;
-    let mut out = Vec::with_capacity(file_size as usize);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&file_size.to_le_bytes());
-    out.extend_from_slice(&[0, 0, 0, 0]);
-    out.extend_from_slice(&62u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&width.to_le_bytes());
-    out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&pixel_bytes.to_le_bytes());
-    // 72 dpi.
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes());
-    out.extend_from_slice(&[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0]);
-    for row in bits.chunks(row_bytes.max(1)).rev() {
+    let mut out = Vec::with_capacity(62 + padded * rows);
+    paperust_image::write_header(&mut out, width, height, 1).ok()?;
+    for row in bits.chunks(row_bytes.max(1)) {
         // Set bits are black, which is palette entry 0.
         out.extend(row.iter().map(|byte| !byte));
         // The padding bits past the width are white either way.
@@ -657,13 +640,16 @@ mod tests {
         assert_eq!(&image[..2], b"BM");
         assert_eq!(u32::from_le_bytes(image[2..6].try_into().unwrap()), 70);
         assert_eq!(&image[54..62], &[0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0]);
-        // Bottom-up: the white row first; padding zero.
-        assert_eq!(&image[62..66], &[0xFF, 0xFF, 0, 0]);
-        assert_eq!(&image[66..70], &[0x80, 0x3F, 0, 0]);
+        // Top-down: the black row first; padding zero.
+        assert_eq!(&image[62..66], &[0x80, 0x3F, 0, 0]);
+        assert_eq!(&image[66..70], &[0xFF, 0xFF, 0, 0]);
         let mut reader = paperust_image::BmpReader::new(std::io::Cursor::new(image), false).unwrap();
         assert_eq!((reader.width(), reader.height(), reader.bpp()), (10, 2, 1));
-        let mut row = [0u8; 4];
-        reader.read_raw_row(&mut row, 0).unwrap();
+        let (mut gray, mut raw) = ([0u8; 10], [0u8; 4]);
+        reader.read_gray_row(&mut gray, &mut raw, 0).unwrap();
+        assert_eq!(gray, [255, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        reader.read_gray_row(&mut gray, &mut raw, 1).unwrap();
+        assert_eq!(gray, [255; 10]);
         assert!(bmp(&bits, 10, 3).is_none(), "rows missing");
         assert!(bmp(&vec![0; 130 * 2], 1040, 2).is_none(), "wider than MAX_BMP_ROW");
     }
