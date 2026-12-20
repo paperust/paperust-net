@@ -19,10 +19,9 @@ include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-*", "/NOTICE"]
 memchr = "2"
 # The system's random generator: `esp_fill_random` under ESP-IDF, the operating system's on a PC.
 getrandom = "0.4"
-paperust-text = { git = "https://github.com/paperust/paperust-text" }
-
-[dev-dependencies]
+# The header of the printer's 1-bit BMPs; the firmware has the crate for its pictures anyway.
 paperust-image = { git = "https://github.com/paperust/paperust-image" }
+paperust-text = { git = "https://github.com/paperust/paperust-text" }
 
 [lints]
 workspace = true

@@ -305,10 +305,10 @@ with a short budget.
 
 ## Paperust dependencies
 
-Normal dependency: [paperust-text](https://github.com/paperust/paperust-text) (NFC of file
-names). Outside Paperust: `memchr` (the multipart boundary search; the firmware already has it
-through `quick-xml` and `serde_json`). Dev dependency: [paperust-image](https://github.com/paperust/paperust-image) (reading
-printouts back in tests).
+Normal dependencies: [paperust-text](https://github.com/paperust/paperust-text) (NFC of file
+names) and [paperust-image](https://github.com/paperust/paperust-image) (the BMP header of the
+printouts, which the tests read back with it). Outside Paperust: `memchr` (the multipart boundary
+search; the firmware already has it through `quick-xml` and `serde_json`).
 
 Used by [paperust](https://github.com/paperust/paperust): paperust-web, the firmware
 (`firmware/paperust-fw`) and the simulator (`bins/paperust-sim`).
