@@ -109,10 +109,3 @@ path = "fuzz_targets/names.rs"
 test = false
 doc = false
 bench = false
-
-[[bin]]
-name = "json_diff"
-path = "fuzz_targets/json_diff.rs"
-test = false
-doc = false
-bench = false
