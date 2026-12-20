@@ -20,7 +20,8 @@ memchr = "2"
 # The system's random generator: `esp_fill_random` under ESP-IDF, the operating system's on a PC.
 getrandom = "0.4"
 # The header of the printer's 1-bit BMPs; the firmware has the crate for its pictures anyway.
-paperust-image = { git = "https://github.com/paperust/paperust-image" }
+# Without its dithering options, which the firmware leaves out.
+paperust-image = { git = "https://github.com/paperust/paperust-image", default-features = false }
 paperust-text = { git = "https://github.com/paperust/paperust-text" }
 
 [lints]
