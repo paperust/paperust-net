@@ -32,8 +32,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Instant;
 
 pub use responder::{
-    ANNOUNCE_GAP, ANNOUNCEMENTS, HOST_TTL, MAX_LEGACY_REPLY, MAX_SERVICES, OTHER_TTL, PROBE_WAIT, PROBES, Responder,
-    Service, Transmit,
+    ANNOUNCE_GAP, ANNOUNCEMENTS, HOST_TTL, MAX_LEGACY_REPLY, MAX_SERVICES, MULTICAST_GAP, OTHER_TTL, PROBE_WAIT,
+    PROBES, Responder, Service, Transmit,
 };
 
 /// The mDNS port and IPv4 group.
