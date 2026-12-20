@@ -37,6 +37,11 @@ const SHARED_DELAY_MIN: u64 = 20;
 const SHARED_DELAY_SPAN: u64 = 100;
 /// Answers waiting to go, at most; a flood of queries cannot queue more.
 const MAX_QUEUED: usize = 8;
+/// Goodbyes waiting to go, at most, besides the answers: a goodbye is never dropped for answers.
+const MAX_GOODBYES: usize = MAX_SERVICES + 1;
+/// A record is multicast at most once a second, except to defend a name against a probe (RFC
+/// 6762, 6), so that a flood of queries cannot make the responder flood the link.
+pub const MULTICAST_GAP: Duration = Duration::from_secs(1);
 /// Services registered at most.
 pub const MAX_SERVICES: usize = 4;
 
@@ -110,6 +115,25 @@ struct Entry {
     life: Life,
 }
 
+/// A record as the multicast rate limit tells records apart: its name and type.
+type RecordKey = (Name, u16);
+
+fn key(record: &Record) -> RecordKey {
+    (record.name.clone(), record.kind)
+}
+
+/// A packet waiting for its time.
+#[derive(Debug)]
+struct Queued {
+    at: Instant,
+    transmit: Transmit,
+    /// The types of the services whose records it holds: removing one drops it.
+    kinds: Vec<String>,
+    /// The records it multicasts, for the rate limit.
+    keys: Vec<RecordKey>,
+    goodbye: bool,
+}
+
 /// An mDNS responder for one host name and address and a registry of services (RFC 6762,
 /// RFC 6763). It probes its names before it uses them and renames them when another device
 /// has them (`paperust-2.local`, `Paperust (2)`), announces them, answers queries for them
@@ -127,7 +151,9 @@ pub struct Responder {
     netmask: Ipv4Addr,
     entries: Vec<Entry>,
     /// Packets that wait for their time: delayed answers and goodbyes.
-    queue: Vec<(Instant, Transmit)>,
+    queue: Vec<Queued>,
+    /// When each record was last multicast, within the last [`MULTICAST_GAP`].
+    multicast: Vec<(RecordKey, Instant)>,
     conflicts: Vec<Instant>,
     random: Random,
 }
@@ -147,6 +173,7 @@ impl Responder {
             netmask,
             entries: Vec::new(),
             queue: Vec::new(),
+            multicast: Vec::new(),
             conflicts: Vec::new(),
             random,
         };
@@ -205,17 +232,23 @@ impl Responder {
         true
     }
 
-    /// Removes the service of type `kind`; one that was announced says goodbye.
+    /// Removes the service of type `kind`; one that was announced says goodbye. Answers still
+    /// waiting that hold its records are dropped; the others go.
     pub fn remove(&mut self, kind: &str, now: Instant) {
         let Some(index) = self.entries.iter().position(|entry| entry.service.kind.eq_ignore_ascii_case(kind)) else {
             return;
         };
         let entry = self.entries.remove(index);
+        self.queue
+            .retain(|queued| queued.goodbye || !queued.kinds.iter().any(|queued| queued.eq_ignore_ascii_case(kind)));
         if entry.life.announced() {
             let records = self.service_records(&entry);
             if let Some(packet) = unsolicited(&records, Some(0)) {
-                self.queue.retain(|(_, transmit)| transmit.to.is_some());
-                self.push(now, Transmit { packet, to: None });
+                let goodbyes = self.queue.iter().filter(|queued| queued.goodbye).count();
+                if goodbyes < MAX_GOODBYES {
+                    let transmit = Transmit { packet, to: None };
+                    self.queue.push(Queued { at: now, transmit, kinds: Vec::new(), keys: Vec::new(), goodbye: true });
+                }
             }
         }
     }
@@ -249,14 +282,18 @@ impl Responder {
             .map(|entry| &entry.life)
             .filter(|life| host_owned || matches!(life.phase, Phase::Probing { .. }));
         let lives = std::iter::once(&self.host_life).chain(services);
-        lives.filter(|life| stepping(life)).map(|life| life.due).chain(self.queue.iter().map(|(at, _)| *at)).min()
+        lives.filter(|life| stepping(life)).map(|life| life.due).chain(self.queue.iter().map(|queued| queued.at)).min()
     }
 
     /// The next packet to send by `now`: a waiting answer or goodbye, a probe, an
     /// announcement. Call until `None`.
     pub fn poll(&mut self, now: Instant) -> Option<Transmit> {
-        if let Some(index) = self.queue.iter().position(|(at, _)| *at <= now) {
-            return Some(self.queue.remove(index).1);
+        if let Some(index) = self.queue.iter().position(|queued| queued.at <= now) {
+            let queued = self.queue.remove(index);
+            if queued.transmit.to.is_none() {
+                self.multicast_sent(queued.keys, now);
+            }
+            return Some(queued.transmit);
         }
         self.step_lives(now);
         if let Some(probe) = self.probe(now) {
@@ -349,7 +386,21 @@ impl Responder {
         for index in entries {
             step(&mut self.entries[index].life);
         }
+        self.multicast_sent(records.iter().map(key).collect(), now);
         unsolicited(&records, None).map(|packet| Transmit { packet, to: None })
+    }
+
+    /// Notes that the records of `keys` were multicast at `now`.
+    fn multicast_sent(&mut self, keys: Vec<RecordKey>, now: Instant) {
+        self.multicast.retain(|(key, at)| now.duration_since(*at) < MULTICAST_GAP && !keys.contains(key));
+        self.multicast.extend(keys.into_iter().map(|key| (key, now)));
+    }
+
+    /// Whether `record` went out by multicast within the last [`MULTICAST_GAP`], or waits to.
+    fn multicast_recently(&self, record: &Record, now: Instant) -> bool {
+        let key = key(record);
+        self.multicast.iter().any(|(sent, at)| *sent == key && now.duration_since(*at) < MULTICAST_GAP)
+            || self.queue.iter().any(|queued| queued.transmit.to.is_none() && queued.keys.contains(&key))
     }
 
     /// Takes a packet from `from`: answers a query about our names, or notes a conflict in a
@@ -492,10 +543,15 @@ impl Responder {
         answers.retain(|record| !known(record));
         dedup(&mut additional);
         additional.retain(|record| !known(record) && !answers.iter().any(|answer| answer.same(record)));
+        let unicast = legacy || message.questions.iter().all(|question| question.unicast);
+        // A probe (records in the authority section) is answered at once whatever was sent.
+        if !unicast && message.authority.is_empty() {
+            answers.retain(|record| !self.multicast_recently(record, now));
+            additional.retain(|record| !self.multicast_recently(record, now));
+        }
         if answers.is_empty() {
             return;
         }
-        let unicast = legacy || message.questions.iter().all(|question| question.unicast);
         let shared = answers.iter().any(|record| !record.flush);
         let (id, limit, ttl) =
             if legacy { (message.id, MAX_LEGACY_REPLY, Some(LEGACY_TTL)) } else { (0, MAX_PACKET_OUT, None) };
@@ -521,7 +577,20 @@ impl Responder {
         let transmit = Transmit { packet: writer.finish(), to: unicast.then_some(from) };
         // Answers to one asker and answers of unique records only go at once (RFC 6762, 6).
         let at = if unicast || !shared { now } else { now + self.random_delay(SHARED_DELAY_MIN, SHARED_DELAY_SPAN) };
-        self.push(at, transmit);
+        let sent: Vec<&Record> = answers.iter().chain(&additional).collect();
+        let kinds = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                let records = self.service_records(entry);
+                sent.iter().any(|record| records.iter().any(|own| own.same(record)))
+            })
+            .map(|entry| entry.service.kind.clone())
+            .collect();
+        let keys = if unicast { Vec::new() } else { sent.iter().map(|record| key(record)).collect() };
+        if self.queue.iter().filter(|queued| !queued.goodbye).count() < MAX_QUEUED {
+            self.queue.push(Queued { at, transmit, kinds, keys, goodbye: false });
+        }
     }
 
     fn answer_question(&self, question: &Question, answers: &mut Vec<Record>, additional: &mut Vec<Record>) {
@@ -650,12 +719,6 @@ impl Responder {
         records.extend(self.instance_unique(entry));
         records.extend(self.instance_nsec(entry));
         records
-    }
-
-    fn push(&mut self, at: Instant, transmit: Transmit) {
-        if self.queue.len() < MAX_QUEUED {
-            self.queue.push((at, transmit));
-        }
     }
 
     /// A random wait of `min` to `min + span` milliseconds.

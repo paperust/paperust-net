@@ -12,7 +12,8 @@ use paperust_net::mdns::wire::{
     TYPE_ANY, TYPE_NSEC, TYPE_OPT, TYPE_PTR, TYPE_SRV, TYPE_TXT, Writer,
 };
 use paperust_net::mdns::{
-    ANNOUNCE_GAP, Advertiser, HOST_TTL, MAX_LEGACY_REPLY, OTHER_TTL, PORT, PROBE_WAIT, Responder, Service, Transmit,
+    ANNOUNCE_GAP, Advertiser, HOST_TTL, MAX_LEGACY_REPLY, MULTICAST_GAP, OTHER_TTL, PORT, PROBE_WAIT, Responder,
+    Service, Transmit,
 };
 
 const IP: Ipv4Addr = Ipv4Addr::new(192, 168, 4, 1);
@@ -87,9 +88,16 @@ impl Bench {
     }
 
     /// What `packet` from `from` brings within 200 ms.
-    fn ask(&mut self, packet: &[u8], from: SocketAddr) -> Vec<(Duration, Transmit)> {
+    fn ask_quickly(&mut self, packet: &[u8], from: SocketAddr) -> Vec<(Duration, Transmit)> {
         self.handle(packet, from);
         self.run(Duration::from_millis(200))
+    }
+
+    /// What `packet` from `from` brings, and then a wait past the multicast rate limit, so that
+    /// the next question is answered in full.
+    fn ask(&mut self, packet: &[u8], from: SocketAddr) -> Vec<(Duration, Transmit)> {
+        self.handle(packet, from);
+        self.run(MULTICAST_GAP + Duration::from_millis(200))
     }
 }
 
@@ -186,7 +194,7 @@ fn nothing_is_answered_while_probing() {
     bench.responder.add(web(), bench.now);
     bench.run(Duration::from_millis(300));
     let asked = query(&[("paperust.local", TYPE_A, false), ("_http._tcp.local", TYPE_PTR, false)], &[]);
-    let sent = bench.ask(&asked, peer(PORT));
+    let sent = bench.ask_quickly(&asked, peer(PORT));
     assert!(sent.iter().all(|(_, transmit)| !parse(transmit).is_response()), "only probes");
 }
 
@@ -568,4 +576,73 @@ fn the_advertiser_answers_on_a_socket_and_says_goodbye() {
         }
     };
     assert_eq!(goodbye.answers.len(), 7, "the service's five records and the host's two");
+}
+
+#[test]
+fn a_record_is_multicast_at_most_once_a_second() {
+    let mut bench = Bench::new(zeros);
+    bench.responder.add(web(), bench.now);
+    bench.settle();
+    let asked = query(&[("paperust.local", TYPE_A, false)], &[]);
+    assert_eq!(bench.ask_quickly(&asked, peer(PORT)).len(), 1);
+    // Asked again within the second, by anyone: nothing to the group.
+    assert!(bench.ask_quickly(&asked, SocketAddr::from(([192, 168, 4, 31], PORT))).is_empty());
+    // Asked for unicast, or by a legacy resolver: answered, to the asker alone.
+    let sent = bench.ask_quickly(&query(&[("paperust.local", TYPE_A, true)], &[]), peer(PORT));
+    assert_eq!(sent[0].1.to, Some(peer(PORT)));
+    let sent = bench.ask_quickly(&asked, peer(40_000));
+    assert_eq!(sent[0].1.to, Some(peer(40_000)));
+    // A probe for the name is answered at once whatever went out before (RFC 6762, 6).
+    let mut probe = Writer::new(0, 0, MAX_PACKET_OUT);
+    probe.question(&Question { name: name("paperust.local"), kind: TYPE_ANY, class: CLASS_IN, unicast: false });
+    probe.record(Section::Authority, &a("paperust.local", [192, 168, 4, 77]), None);
+    let sent = bench.ask_quickly(&probe.finish(), peer(PORT));
+    assert_eq!((sent.len(), sent[0].1.to), (1, None));
+    // A second later, to the group again.
+    bench.run(MULTICAST_GAP);
+    assert_eq!(bench.ask_quickly(&asked, peer(PORT)).len(), 1);
+    // A flood of the same question brings one answer a second.
+    bench.run(MULTICAST_GAP);
+    let mut answers = 0;
+    for _ in 0..50 {
+        answers += bench.ask_quickly(&asked, peer(PORT)).len();
+    }
+    assert_eq!(answers, 10, "50 questions over 10 s");
+}
+
+#[test]
+fn removing_a_service_drops_only_its_waiting_answers() {
+    let mut bench = Bench::new(zeros);
+    bench.responder.add(web(), bench.now);
+    bench.responder.add(ipp::net::advertisement("5c01d201-4102-4a03-8b04-05069c3af00d", 631), bench.now);
+    bench.settle();
+    // Two browse answers wait their 20 ms; the printer goes before they leave.
+    bench.handle(&query(&[("_ipp._tcp.local", TYPE_PTR, false)], &[]), peer(PORT));
+    bench.handle(&query(&[("_http._tcp.local", TYPE_PTR, false)], &[]), peer(PORT));
+    bench.responder.remove("_ipp._tcp", bench.now);
+    let sent = bench.run(Duration::from_millis(200));
+    let goodbyes: Vec<&Transmit> = sent.iter().map(|(_, t)| t).filter(|t| parse(t).answers[0].ttl == 0).collect();
+    assert_eq!(goodbyes.len(), 1);
+    assert!(parse(goodbyes[0]).answers.iter().all(|record| record.ttl == 0));
+    let answers: Vec<Message> = sent.iter().map(|(_, t)| parse(t)).filter(|m| m.answers[0].ttl > 0).collect();
+    assert_eq!(answers.len(), 1, "the web server's answer still goes");
+    assert_eq!(answers[0].answers[0].data, RData::Ptr(name("Paperust._http._tcp.local")));
+    assert!(answers[0].additional.iter().all(|record| !record.name.to_string().contains("_ipp")));
+}
+
+#[test]
+fn goodbyes_are_never_dropped_for_answers() {
+    let mut bench = Bench::new(zeros);
+    bench.responder.add(web(), bench.now);
+    bench.settle();
+    // Unicast answers from many askers fill the queue before anything is sent.
+    for host in 10..30u8 {
+        let asker = SocketAddr::from(([192, 168, 4, host], PORT));
+        bench.handle(&query(&[("paperust.local", TYPE_A, true)], &[]), asker);
+    }
+    bench.responder.remove("_http._tcp", bench.now);
+    let sent = bench.run(Duration::from_millis(200));
+    let goodbyes = sent.iter().filter(|(_, t)| parse(t).answers.iter().all(|record| record.ttl == 0)).count();
+    assert_eq!(goodbyes, 1);
+    assert_eq!(sent.len() - goodbyes, 8, "answers are capped, the goodbye is not");
 }

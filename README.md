@@ -69,7 +69,10 @@ web file manager on top of the HTTP core is
   twice, a second apart, probes again on a conflicting record seen later, answers with
   known-answer suppression (at once for unique records and unicast questions, after 20 to
   120 ms when a shared record is in the answer; legacy resolvers get their id and questions
-  back), and says goodbye (TTL 0) for a removed service and when it stops. `mdns::Advertiser`
+  back), multicasts a record at most once a second (`MULTICAST_GAP`; a probe of our name is
+  answered at once, unicast questions are not limited), and says goodbye (TTL 0) for a removed
+  service and when it stops: answers still waiting that hold the removed service's records are
+  dropped, the others go, and a goodbye never waits behind the 8 queued answers. `mdns::Advertiser`
   runs it on a non-blocking `std::net` socket stepped by the owner's loop. Not done: holding an
   answer back for known answers that span several packets (TC), duplicate answer suppression,
   IPv6.
