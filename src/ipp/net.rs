@@ -1,9 +1,10 @@
 //! The IPP printer over real sockets (`std::net`), for the firmware and the simulator alike:
 //! the port of the transport of `PrinterApp.cpp`. An IPP server on port 631, one client at a
-//! time, and its DNS-SD advertisement (`_ipp._tcp` with the `_universal` subtype, which
-//! AirPrint clients need to print without a driver) by the responder of [`crate::mdns`], on a
-//! thread of its own with a stop flag; the main loop polls [`Link::poll`] for [`Update`]s and
-//! drops the [`Link`] to stop it, which waits for the thread (at most [`JOIN_WAIT`]).
+//! time, on a thread of its own with a stop flag; the main loop polls [`Link::poll`] for
+//! [`Update`]s and drops the [`Link`] to stop it, which waits for the thread (at most
+//! [`JOIN_WAIT`]). The caller advertises the printer with the device's one mDNS responder:
+//! [`advertisement`] is its DNS-SD service (`_ipp._tcp` with the `_universal` subtype, which
+//! AirPrint clients need to print without a driver).
 //!
 //! Every page of a job (up to [`MAX_PAGES`]) is scaled to the screen, dithered to one bit, and
 //! stored as a 1-bit BMP `print-NNNNNN.bmp` in the printouts folder: written to a closed
@@ -15,7 +16,6 @@
 //! for [`crate::http_core::STALL`], or the connection reaching 120 s (the IPP loop checks its own
 //! 120 s only between requests), ends it.
 
-use std::cell::Cell;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -30,7 +30,7 @@ use super::scaler::ScaledPageSink;
 use super::service::{Service, ServiceConfig};
 use crate::card::{Card, FreeSpace, Staged};
 use crate::http_core::{Conn, Socket};
-use crate::mdns::{self, Advertiser, Responder, ServiceInfo};
+use crate::mdns;
 use crate::worker::{self, Updates, Worker};
 
 /// `IPP_PORT`.
@@ -51,8 +51,6 @@ const CONNECTION_BUDGET: Duration = Duration::from_secs(120);
 const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// The wait between two looks at the sockets while nothing happens.
 const IDLE_TICK: Duration = Duration::from_millis(20);
-/// The second announcement follows the first after this long (RFC 6762, 8.3).
-const ANNOUNCE_AGAIN: Duration = Duration::from_secs(1);
 /// Names tried for a printout (`allocatePrintName(..., 64, ...)`).
 const NAME_ATTEMPTS: u32 = 64;
 /// Pages printed of one job; the rest are drained unprinted. A bound on the files one job
@@ -88,15 +86,16 @@ pub fn uuid_from(bytes: [u8; 6]) -> String {
     format!("5c01d2{a:02x}-41{b:02x}-4a{c:02x}-8b{d:02x}-{e:02x}{f:02x}9c3af00d")
 }
 
-/// Where the DNS-SD advertisement goes.
-#[derive(Debug, Clone)]
-pub struct Advertising {
-    /// The responder's socket address (port 5353 on the device).
-    pub bind: SocketAddrV4,
-    /// The interface on which it joins the group; `None` joins nothing (tests on loopback).
-    pub interface: Option<Ipv4Addr>,
-    /// Where announcements go: the group, or a test socket.
-    pub group: SocketAddrV4,
+/// The DNS-SD service of the printer listening on `port` with `uuid`, for the device's mDNS
+/// responder: instance [`NAME`] of `_ipp._tcp`, subtype `_universal`, the TXT record of C++.
+pub fn advertisement(uuid: &str, port: u16) -> mdns::Service {
+    mdns::Service {
+        instance: NAME.to_string(),
+        kind: "_ipp._tcp".to_string(),
+        subtypes: vec!["_universal".to_string()],
+        port,
+        txt: txt(uuid),
+    }
 }
 
 /// What a printer needs.
@@ -106,14 +105,10 @@ pub struct Options {
     pub card: PathBuf,
     /// The printouts folder from the card's root ([`FOLDER`]).
     pub folder: String,
-    /// The device's address, for the printer uri and the mDNS host record.
+    /// The device's address, for the printer uri.
     pub ip: Ipv4Addr,
-    /// The mask of its subnet: mDNS queries from elsewhere are ignored.
-    pub netmask: Ipv4Addr,
     /// The IPP server's address.
     pub listen: SocketAddrV4,
-    /// The DNS-SD advertisement; `None` advertises nothing.
-    pub advertising: Option<Advertising>,
     /// The printer's uuid, bare (`uuid_from`).
     pub uuid: String,
     /// The page size, the screen in portrait.
@@ -125,23 +120,16 @@ pub struct Options {
 }
 
 impl Options {
-    /// The C++ printer on `ip`: port 631, advertised on the group from `ip`, a random uuid,
-    /// [`FOLDER`], the screen of the X4 Pro.
+    /// The C++ printer on `ip`: port 631, a random uuid, [`FOLDER`], the screen of the X4 Pro.
     pub fn new(card: impl Into<PathBuf>, ip: Ipv4Addr) -> Self {
-        let random = crate::random_word().to_be_bytes();
-        let more = crate::random_word().to_be_bytes();
-        let uuid = uuid_from([random[0], random[1], random[2], random[3], more[0], more[1]]);
+        let mut random = [0; 6];
+        crate::fill_random(&mut random);
+        let uuid = uuid_from(random);
         Self {
             card: card.into(),
             folder: FOLDER.to_string(),
             ip,
-            netmask: Ipv4Addr::new(255, 255, 255, 0),
             listen: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, PORT),
-            advertising: Some(Advertising {
-                bind: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, mdns::PORT),
-                interface: Some(ip),
-                group: SocketAddrV4::new(mdns::GROUP, mdns::PORT),
-            }),
             uuid,
             page_width: 480,
             page_height: 800,
@@ -388,55 +376,25 @@ struct Printer {
     updates: Updates<Update>,
     service: Box<Service<PrinterSink>>,
     max_job_bytes: u32,
-    advertiser: Option<Advertiser>,
     started: Instant,
 }
 
 impl Printer {
     fn run(mut self, listener: TcpListener) {
-        if let Some(advertiser) = &self.advertiser {
-            advertiser.announce(false);
-        }
-        let mut announced_again = false;
         self.updates.send(Update::Ready);
         while !self.stop.load(Ordering::Relaxed) {
             if let Ok((stream, _)) = listener.accept() {
                 self.serve(stream);
-                // Between back-to-back clients too.
-                if let Some(advertiser) = &self.advertiser {
-                    advertiser.poll();
-                }
                 continue;
             }
-            if let Some(advertiser) = &self.advertiser {
-                advertiser.poll();
-                if !announced_again && self.started.elapsed() >= ANNOUNCE_AGAIN {
-                    announced_again = true;
-                    advertiser.announce(false);
-                }
-            }
             std::thread::sleep(IDLE_TICK);
-        }
-        if let Some(advertiser) = &self.advertiser {
-            advertiser.announce(true);
         }
     }
 
     /// One client until it closes, fails or runs out of time.
     fn serve(&mut self, stream: TcpStream) {
         let _ = stream.set_nodelay(true);
-        // Queries are answered while a client is served, every [`STOP_CHECK`] at most.
-        let last_poll = Cell::new(Instant::now());
-        let advertiser = self.advertiser.as_ref();
-        let advertise = || {
-            if let Some(advertiser) = advertiser
-                && last_poll.get().elapsed() >= STOP_CHECK
-            {
-                last_poll.set(Instant::now());
-                advertiser.poll();
-            }
-        };
-        let socket = Socket::new(stream).with_stop(Arc::clone(&self.stop)).with_tick(&advertise);
+        let socket = Socket::new(stream).with_stop(Arc::clone(&self.stop));
         let mut conn = Conn::new(socket).with_budget(CONNECTION_BUDGET, 0).with_write_wait(WRITE_WAIT);
         let started = self.started;
         let up_time = move || started.elapsed().as_secs() as u32;
@@ -451,14 +409,13 @@ impl Printer {
     }
 }
 
-/// A printer running on its own thread. Dropping it stops the printer, says goodbye on
-/// mDNS, and waits for the thread (at most [`JOIN_WAIT`]).
+/// A printer running on its own thread. Dropping it stops the printer and waits for the
+/// thread (at most [`JOIN_WAIT`]).
 pub struct Link {
     updates: Receiver<Update>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     port: u16,
-    mdns_port: Option<u16>,
     ended: bool,
 }
 
@@ -468,23 +425,6 @@ impl Link {
         let listener = TcpListener::bind(options.listen)?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
-        let advertiser = match &options.advertising {
-            Some(advertising) => {
-                let responder = Responder::new(ServiceInfo {
-                    instance: NAME.to_string(),
-                    service: "_ipp._tcp".to_string(),
-                    subtypes: vec!["_universal".to_string()],
-                    host: HOST.to_string(),
-                    ip: options.ip,
-                    netmask: options.netmask,
-                    port,
-                    txt: txt(&options.uuid),
-                });
-                Some(Advertiser::new(responder, advertising.bind, advertising.interface, advertising.group)?)
-            }
-            None => None,
-        };
-        let mdns_port = advertiser.as_ref().map(Advertiser::port);
         let config = ServiceConfig {
             printer_name: NAME.to_string(),
             make_and_model: format!("{NAME} E-Reader"),
@@ -501,30 +441,19 @@ impl Link {
         let sink =
             PrinterSink::new(card, options.folder.clone(), options.page_width, options.page_height, sender.clone());
         let service = Box::new(Service::new(config, sink, options.page_width, options.page_height));
-        let printer = Printer {
-            stop: Arc::clone(&stop),
-            updates: sender,
-            service,
-            max_job_bytes,
-            advertiser,
-            started: Instant::now(),
-        };
+        let printer =
+            Printer { stop: Arc::clone(&stop), updates: sender, service, max_job_bytes, started: Instant::now() };
         let worker = Worker::enter();
         let thread = std::thread::Builder::new().name("ipp".into()).stack_size(STACK_SIZE).spawn(move || {
             let _worker = worker;
             printer.run(listener);
         })?;
-        Ok(Self { updates, stop, thread: Some(thread), port, mdns_port, ended: false })
+        Ok(Self { updates, stop, thread: Some(thread), port, ended: false })
     }
 
     /// The port of the IPP server.
     pub fn port(&self) -> u16 {
         self.port
-    }
-
-    /// The port of the mDNS responder, if it advertises.
-    pub fn mdns_port(&self) -> Option<u16> {
-        self.mdns_port
     }
 
     /// The next update, if one came. A printer that went away without a word has failed.

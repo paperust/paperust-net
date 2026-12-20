@@ -2,7 +2,8 @@
 //! [`http`] is a small HTTP/1.1 server over any byte stream, [`names`] checks the names and paths
 //! a browser or a sender gives, and [`card`] writes what arrives to the card. [`localsend`] is the
 //! LocalSend receive core, [`ipp`] the IPP printer core, [`calibre`] the Calibre wireless device
-//! client, and [`mdns`] and [`sntp`] announce the reader and set its clock. The routes of the
+//! client, and [`mdns`] (one responder for the host name and every service) and [`sntp`]
+//! announce the reader and set its clock. The routes of the
 //! reader's own web file manager live in paperust (`crates/paperust-web`).
 
 pub mod calibre;
@@ -16,12 +17,23 @@ pub mod names;
 pub mod sntp;
 mod worker;
 
-/// A random word, from the standard library's seeded hasher: each `RandomState` has fresh
-/// keys (from the system's random source, on the device too), so the low half of the empty
-/// hash differs from call to call. Enough for ids and tokens that only tell sessions apart.
+/// Fills `out` from the system's random generator: `getrandom`, which is `esp_fill_random` under
+/// ESP-IDF. Used for tokens, ids and nonces. On the ESP32 family the hardware generator is truly
+/// random only while the radio is on (or an entropy source of the bootloader is enabled), which
+/// is when the services that ask run.
+pub fn fill_random(out: &mut [u8]) {
+    // The generator of every supported system fills or fails for good (no `/dev/urandom`);
+    // going on with bytes that are not random would give guessable tokens.
+    if let Err(error) = getrandom::fill(out) {
+        panic!("the system random generator failed: {error}");
+    }
+}
+
+/// A random word from [`fill_random`].
 pub(crate) fn random_word() -> u32 {
-    use std::hash::{BuildHasher, Hasher};
-    std::collections::hash_map::RandomState::new().build_hasher().finish() as u32
+    let mut word = [0; 4];
+    fill_random(&mut word);
+    u32::from_le_bytes(word)
 }
 
 pub use worker::workers_running;

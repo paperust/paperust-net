@@ -17,6 +17,8 @@ include = ["/src", "/Cargo.toml", "/README.md", "/LICENSE-*", "/NOTICE"]
 [dependencies]
 # memmem for the multipart boundary; already in the firmware through quick-xml and serde_json.
 memchr = "2"
+# The system's random generator: `esp_fill_random` under ESP-IDF, the operating system's on a PC.
+getrandom = "0.4"
 paperust-text = { git = "https://github.com/paperust/paperust-text" }
 
 [dev-dependencies]
