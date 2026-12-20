@@ -44,6 +44,9 @@ web file manager on top of the HTTP core is
   `card::forget_place` record a replacement in progress, and `card::sweep` clears temporary files
   and puts back a file moved aside by a power loss (a card path, or a file of the data folder
   such as an uploaded font).
+- **JSON** (`json`): `json::Scanner`, a validating scanner with a depth limit that keeps only
+  what its caller asks for (LocalSend reads with it), and `json::lenient`, the key search of the
+  Calibre C client, which finds `"key":` anywhere and never fails; both decode escapes alike.
 - **Calibre** wireless device client (`calibre`): UDP discovery, the length-prefixed JSON
   session of Calibre's smart device driver with the SHA-1 password answer, books streamed to
   storage below the books folder and deleted on request, and a device uuid kept on the card.
@@ -279,7 +282,7 @@ the pieces change nothing.
 - `calibre`: arbitrary bytes as what Calibre sends to a `calibre::session::Session` over an
   in-memory card: every reply is a well-formed message, every file opened is closed and lies in
   the books folder, and a book told arrived whole.
-- `calibre_json`: arbitrary bytes to the key search of `calibre::json`, the `lpaths` of a
+- `calibre_json`: arbitrary bytes to the key search of `json::lenient`, the `lpaths` of a
   deletion, the escape of an error text, the book metadata and the discovery answer.
 - `sntp`: arbitrary bytes as an SNTP answer: a time taken is in range; an answer built with every
   check met gives the time it carries, and only for its nonce.
