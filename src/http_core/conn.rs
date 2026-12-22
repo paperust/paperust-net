@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::time::{Duration, Instant};
 
 use super::chunked::ChunkStep;
-use super::head::{Head, HeadError, head_end, parse_head};
+use super::head::{Head, HeadError, ResponseHead, head_end, parse_head, parse_response_head};
 use super::transport::Transport;
 use super::{BUFFER, HEAD_WAIT, MAX_HEAD, MAX_TARGET, STALL, WRITE_WAIT};
 
@@ -378,6 +378,18 @@ impl<T: Transport> Conn<T> {
     /// [`super::MAX_HEAD`]. The head is taken from the buffer; what follows it (the body, a
     /// pipelined request) stays.
     pub fn read_head(&mut self) -> Result<Head<'_>, HeadError> {
+        let head = self.take_head()?;
+        parse_head(&self.buf[head])
+    }
+
+    /// Reads the head of a response, for a client, as [`Conn::read_head`] reads a request's.
+    pub fn read_response_head(&mut self) -> Result<ResponseHead<'_>, HeadError> {
+        let head = self.take_head()?;
+        parse_response_head(&self.buf[head])
+    }
+
+    /// Waits for a whole head and takes it from the buffer: where it lies there.
+    fn take_head(&mut self) -> Result<std::ops::Range<usize>, HeadError> {
         // A head wait too long for the clock is no limit.
         let deadline = Instant::now().checked_add(self.head_wait);
         let read_before = self.read;
@@ -422,6 +434,6 @@ impl<T: Transport> Conn<T> {
         };
         let start = self.start;
         self.start += len;
-        parse_head(&self.buf[start..start + len])
+        Ok(start..start + len)
     }
 }

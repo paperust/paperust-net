@@ -29,7 +29,7 @@ use std::time::Duration;
 pub use body::{Body, BodyError};
 pub use chunked::{ChunkDecoder, ChunkFeed, ChunkStep};
 pub use conn::{Conn, ConnError};
-pub use head::{Framing, Head, HeadError, Headers, Version, head_end, parse_head};
+pub use head::{Framing, Head, HeadError, Headers, ResponseHead, Version, head_end, parse_head, parse_response_head};
 pub use transport::{STOP_CHECK, Socket, Transport};
 
 /// The largest head (request line, header fields and the blank line that ends them).

@@ -194,7 +194,27 @@ pub fn parse_head(bytes: &[u8]) -> Result<Head<'_>, HeadError> {
         b"HTTP/1.0" => Version::Http10,
         _ => return Err(HeadError::Malformed),
     };
+    let Fields { framing, close, keep, expect_continue, lines } = parse_fields(fields)?;
+    let keep_alive = match version {
+        Version::Http11 => !close,
+        Version::Http10 => keep && !close,
+    };
+    Ok(Head { method, target, version, framing, keep_alive, expect_continue, fields: lines })
+}
 
+/// What the header fields of a request or a response say.
+struct Fields<'b> {
+    framing: Framing,
+    /// `Connection: close` and `Connection: keep-alive`.
+    close: bool,
+    keep: bool,
+    expect_continue: bool,
+    /// The field lines, without the blank line after them.
+    lines: &'b [u8],
+}
+
+/// Checks the field lines up to the blank line, as [`parse_head`] says.
+fn parse_fields(fields: &[u8]) -> Result<Fields<'_>, HeadError> {
     let mut length = None;
     let mut chunked = None;
     let mut close = false;
@@ -240,10 +260,38 @@ pub fn parse_head(bytes: &[u8]) -> Result<Head<'_>, HeadError> {
         (Some(0) | None, None) => Framing::None,
         (Some(length), None) => Framing::Length(length),
     };
-    let keep_alive = match version {
-        Version::Http11 => !close,
-        Version::Http10 => keep && !close,
-    };
-    let fields = &fields[..fields.len() - rest.len()];
-    Ok(Head { method, target, version, framing, keep_alive, expect_continue, fields })
+    let lines = &fields[..fields.len() - rest.len()];
+    Ok(Fields { framing, close, keep, expect_continue, lines })
+}
+
+/// The head of a response; the slices are those of the connection's buffer.
+#[derive(Debug, Clone, Copy)]
+pub struct ResponseHead<'b> {
+    pub status: u16,
+    /// [`Framing::None`] also when the response does not say how long its body is: the
+    /// end of the connection would end it, which a cut connection cannot be told from.
+    pub framing: Framing,
+    fields: &'b [u8],
+}
+
+impl<'b> ResponseHead<'b> {
+    /// The value of the first field named `name` (ignoring ASCII case).
+    pub fn header(&self, name: &str) -> Option<&'b [u8]> {
+        let mut fields = Headers { rest: self.fields };
+        fields.find(|(field, _)| field.eq_ignore_ascii_case(name.as_bytes())).map(|(_, value)| value)
+    }
+}
+
+/// Parses the head of a response: `HTTP/1.x SP status SP reason` (the reason may be missing),
+/// then the fields under the rules of [`parse_head`].
+pub fn parse_response_head(bytes: &[u8]) -> Result<ResponseHead<'_>, HeadError> {
+    let (line, fields) = split_line(bytes).ok_or(HeadError::Malformed)?;
+    let rest = line.strip_prefix(b"HTTP/1.1 ").or_else(|| line.strip_prefix(b"HTTP/1.0 "));
+    let (code, reason) = rest.and_then(|rest| rest.split_at_checked(3)).ok_or(HeadError::Malformed)?;
+    if !code.iter().all(u8::is_ascii_digit) || !(reason.is_empty() || reason.starts_with(b" ")) {
+        return Err(HeadError::Malformed);
+    }
+    let status = code.iter().fold(0, |status, digit| status * 10 + u16::from(digit - b'0'));
+    let Fields { framing, lines, .. } = parse_fields(fields)?;
+    Ok(ResponseHead { status, framing, fields: lines })
 }
