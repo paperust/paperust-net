@@ -217,7 +217,7 @@ The tests of this crate read none of the test-data directories (`PAPERUST_FORMAT
 `PAPERUST_IMAGE_DIR`).
 
 CI (`.github/workflows/check.yaml`) checks out every library repository and the `tools/siblings`
-folder of the paperust repository next to this one (with `SIBLINGS_TOKEN`), installs the shared
+folder of the paperust repository next to this one, installs the shared
 configuration and runs `nix develop -c just check`.
 
 ## Test data
