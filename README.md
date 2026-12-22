@@ -80,6 +80,9 @@ web file manager on top of the HTTP core is
   answer back for known answers that span several packets (TC), duplicate answer suppression,
   IPv6.
 - **SNTP** client (`sntp`) for the clock.
+- **Downloads** (`fetch`): a `GET` that follows up to 5 redirects (never from `https` to `http`) and
+  hands the body out in slices up to a size the caller sets; a body without a size is refused. TLS
+  is the platform's, through the `Connect` trait; `Plain` speaks `http` alone.
 - **Runners** (`http::server`, `calibre::net`, `localsend::net`, `ipp::net`, `sntp`): each service over
   `std::net` sockets on a thread with a stop flag; the main loop polls a `Link` (or steps a
   `Driver`) for updates from a bounded queue of 32, and `workers_running` tells when the card
