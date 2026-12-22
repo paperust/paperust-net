@@ -2,13 +2,14 @@
 //! [`http`] is a small HTTP/1.1 server over any byte stream, [`names`] checks the names and paths
 //! a browser or a sender gives, and [`card`] writes what arrives to the card. [`localsend`] is the
 //! LocalSend receive core, [`ipp`] the IPP printer core, [`calibre`] the Calibre wireless device
-//! client, and [`mdns`] (one responder for the host name and every service) and [`sntp`]
+//! client, [`fetch`] an HTTP client for downloads, and [`mdns`] (one responder for the host name and every service) and [`sntp`]
 //! announce the reader and set its clock. [`json`] reads the JSON of LocalSend and Calibre. The
 //! routes of the
 //! reader's own web file manager live in paperust (`crates/paperust-web`).
 
 pub mod calibre;
 pub mod card;
+pub mod fetch;
 pub mod http;
 pub mod http_core;
 pub mod ipp;
