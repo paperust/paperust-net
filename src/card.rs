@@ -150,7 +150,8 @@ pub fn sweep(root: &Path) -> Swept {
     let mut names: Vec<String> = entries
         .take(MAX_SWEPT_ENTRIES)
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        // Not `DirEntry::file_type`, which `std` for ESP-IDF does not know on FAT.
+        .filter(|entry| entry.metadata().is_ok_and(|meta| meta.is_file()))
         .filter_map(|entry| entry.file_name().into_string().ok())
         .collect();
     // Backups before their notes.
