@@ -109,3 +109,10 @@ path = "fuzz_targets/names.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "opds"
+path = "fuzz_targets/opds.rs"
+test = false
+doc = false
+bench = false
