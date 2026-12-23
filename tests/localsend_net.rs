@@ -1,14 +1,15 @@
 //! The LocalSend receiver over real sockets on localhost: a fake sender announces itself,
 //! prepares uploads and sends files over HTTP; the files land in a temporary card.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use paperust_net::localsend::net::{Driver, Link, Options, Update};
+use paperust_net::http_core::Transport;
+use paperust_net::localsend::net::{Driver, Link, Options, Tls, Update};
 
 const FINGERPRINT: &str = "devicefingerprnt";
 
@@ -324,6 +325,52 @@ fn files_the_card_has_no_room_for_are_refused() {
     assert!(!root.join("received/a.txt").exists());
     free.store(FREE_RESERVE + 5, Ordering::Relaxed);
     assert_eq!(post(port, &upload_target(&session, "a", &token), b"hello").0, 200);
+    drop(link);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Stands in for the platform's TLS: takes a two-byte greeting as the handshake.
+struct FakeTls;
+
+impl Tls for FakeTls {
+    fn fingerprint(&self) -> String {
+        "CERTIFICATE".into()
+    }
+
+    fn accept(&self, mut stream: TcpStream, _: &Arc<AtomicBool>) -> io::Result<Box<dyn Transport>> {
+        let mut greeting = [0u8; 2];
+        stream.read_exact(&mut greeting)?;
+        match greeting {
+            [0x16, 1] => Ok(Box::new(stream)),
+            _ => Err(io::ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+#[test]
+fn a_receiver_with_tls_announces_it_and_takes_plain_senders_too() {
+    let root = card("tls");
+    let udp = sender();
+    let clock = Arc::new(AtomicU32::new(0));
+    let mut options = options(&root, &udp, &clock);
+    options.tls = Some(Arc::new(FakeTls));
+    let link = Link::start(options).unwrap();
+    let mut buf = [0u8; 512];
+    let len = udp.recv(&mut buf).unwrap();
+    let announce = String::from_utf8_lossy(&buf[..len]).into_owned();
+    assert!(announce.contains(r#""protocol":"https""#), "{announce}");
+    assert!(announce.contains(r#""fingerprint":"CERTIFICATE""#), "{announce}");
+
+    let address = (Ipv4Addr::LOCALHOST, link.port());
+    let info = b"GET /api/localsend/v2/info HTTP/1.1\r\n\r\n";
+    let (status, body) = request(address, &[b"\x16\x01", &info[..]].concat());
+    assert_eq!(status, 200, "over TLS");
+    assert!(body.contains(r#""fingerprint":"CERTIFICATE""#), "{body}");
+    assert_eq!(request(address, info).0, 200, "plain");
+    assert_eq!(request(address, &[b"\x16\x02", &info[..]].concat()).0, 0, "a failed handshake");
+    // A client that says nothing and goes away does not hold the receiver.
+    drop(TcpStream::connect(address).unwrap());
+    assert_eq!(request(address, info).0, 200, "after a silent one");
     drop(link);
     std::fs::remove_dir_all(&root).unwrap();
 }

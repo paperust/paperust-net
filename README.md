@@ -50,9 +50,11 @@ web file manager on top of the HTTP core is
 - **Calibre** wireless device client (`calibre`): UDP discovery, the length-prefixed JSON
   session of Calibre's smart device driver with the SHA-1 password answer, books streamed to
   storage below the books folder and deleted on request, and a device uuid kept on the card.
-- **LocalSend** protocol v2 receiver (`localsend`): multicast announces, the plain HTTP API on
+- **LocalSend** protocol v2 receiver (`localsend`): multicast announces, the HTTP API on
   port 53317, prepare-upload, sessions and tokens bound to the sender, file name sanitization
-  and collision names (` (1)` to ` (99)`).
+  and collision names (` (1)` to ` (99)`). Over HTTPS too when the platform brings its TLS
+  (`localsend::net::Tls`): the announce then names `https` and the fingerprint of the certificate,
+  and the port takes both, told apart by the first byte.
 - **IPP** printer (`ipp`): the HTTP loop with identity and chunked bodies, the IPP request parser
   and response writer, the printer object, streaming Apple (URF) and PWG raster decoding, and
   page scaling with Floyd-Steinberg dithering into 1-bit pages. Each complete page of a job
@@ -141,7 +143,8 @@ the matching code of PapyriX, and file data streams to the card instead of being
   (100 MiB) in `FILE_CHUNK_SIZE` (4 KiB) pieces, 20 discovery broadcasts 500 ms apart, a session
   ended after 5 minutes without a message (`calibre::net::IDLE_LIMIT`).
 - LocalSend: `MAX_FILES` (16) per session, files of at most `MAX_FILE_BYTES` (256 MiB), a
-  session idle for 60 s expires; request targets of `MAX_TARGET_LEN` (the longest the API has,
+  session idle for 60 s expires; the first byte of a connection within 5 s, its TLS handshake
+  bounded by the platform; request targets of `MAX_TARGET_LEN` (the longest the API has,
   else 414), JSON bodies read to a nesting depth of `MAX_DEPTH` (10).
 - IPP: pages of at most `MAX_WIDTH_PX` × `MAX_HEIGHT_PX` (2560 × 4096), one row buffer, so
   memory does not depend on page or job size; `ipp::net::MAX_PAGES` (64, as many printouts as

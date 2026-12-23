@@ -32,6 +32,20 @@ pub trait Transport {
     }
 }
 
+impl<T: Transport + ?Sized> Transport for Box<T> {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
+        (**self).read_within(buf, wait)
+    }
+
+    fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+        (**self).write_within(data, wait)
+    }
+
+    fn is_stopped(&self) -> bool {
+        (**self).is_stopped()
+    }
+}
+
 impl<T: Transport + ?Sized> Transport for &mut T {
     fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
         (**self).read_within(buf, wait)
