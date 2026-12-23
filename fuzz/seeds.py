@@ -220,6 +220,22 @@ def net():
     )
     write("mdns", "query", query)
 
+    feed = (
+        '<feed xmlns="http://www.w3.org/2005/Atom"><title>A &amp; b</title>'
+        '<link rel="next" href="?page=2"/><link rel="search" href="/s?q={searchTerms}"/>'
+        '<entry><title>New</title><link type="application/atom+xml" href="../new/"/></entry>'
+        "<entry><title><![CDATA[Book]]></title><author><name>Author</name></author>"
+        '<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" '
+        'title="EPUB" length="12" href="//other/b.epub"/></entry></feed>'
+    )
+    write("opds", "feed", b"\x02" + feed.encode())
+    write(
+        "opds",
+        "search",
+        b"\x01<O><Url type='application/atom+xml' template='/s?q={searchTerms}&amp;p={startPage?}'/></O>",
+    )
+    write("opds", "link", b"\x01../a/./b?c=%20#d")
+
 
 if __name__ == "__main__":
     net()

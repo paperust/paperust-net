@@ -25,7 +25,7 @@ fn server(answers: Vec<Vec<u8>>) -> (String, JoinHandle<Vec<String>>) {
     (base, thread)
 }
 
-fn fetch(url: &str, max: u64) -> (Result<u64, FetchError>, Vec<u8>) {
+fn fetched(url: &str, max: u64) -> (Result<u64, FetchError>, Vec<u8>) {
     let mut got = Vec::new();
     let stop = Arc::new(AtomicBool::new(false));
     let result = get(&Plain, &Url::parse(url).unwrap(), "test/1", max, &stop, &mut |data| {
@@ -82,7 +82,7 @@ fn a_body_arrives_whole_whatever_its_framing() {
         answer("200 OK\nTransfer-Encoding: chunked", &chunked),
     ]);
     for _ in 0..2 {
-        let (result, got) = fetch(&format!("{base}/a?b"), 100_000);
+        let (result, got) = fetched(&format!("{base}/a?b"), 100_000);
         assert_eq!(result.unwrap(), 100_000);
         assert!(got == data);
     }
@@ -103,7 +103,7 @@ fn a_body_past_its_limit_cut_or_without_a_size_is_an_error() {
         b"SSH-2.0-x\r\n\r\n".to_vec(),
         Vec::new(),
     ]);
-    let next = || fetch(&base, 10).0.unwrap_err();
+    let next = || fetched(&base, 10).0.unwrap_err();
     assert!(matches!(next(), FetchError::TooLarge));
     assert!(matches!(next(), FetchError::TooLarge));
     assert!(matches!(next(), FetchError::Connection(_)));
@@ -120,16 +120,16 @@ fn redirects_are_followed_a_few_times() {
     let moved = |to: &str| answer(&format!("302 Found\nLocation: {to}\nContent-Length: 0"), b"");
     let (last, last_thread) = server(vec![answer("200 OK\nContent-Length: 2", b"ok")]);
     let (base, thread) = server(vec![moved("/next?x"), moved(&format!("{last}/file"))]);
-    assert_eq!(fetch(&base, 10).1, b"ok");
+    assert_eq!(fetched(&base, 10).1, b"ok");
     assert!(thread.join().unwrap()[1].starts_with("GET /next?x "));
     assert!(last_thread.join().unwrap()[0].starts_with("GET /file "));
 
     let (base, thread) = server(vec![moved("/"); MAX_REDIRECTS + 1]);
-    assert!(matches!(fetch(&base, 10).0, Err(FetchError::Protocol)));
+    assert!(matches!(fetched(&base, 10).0, Err(FetchError::Protocol)));
     thread.join().unwrap();
-    for bad in ["next", "//evil/x", "ftp://a/", ""] {
+    for bad in ["ftp://a/", "mailto:a@b", "http://u:p@a/", "//", ""] {
         let (base, thread) = server(vec![moved(bad)]);
-        assert!(matches!(fetch(&base, 10).0, Err(FetchError::Protocol)), "{bad:?}");
+        assert!(matches!(fetched(&base, 10).0, Err(FetchError::Protocol)), "{bad:?}");
         thread.join().unwrap();
     }
 }
@@ -190,4 +190,65 @@ fn a_stop_and_a_full_card_end_a_download() {
     let full = get(&Plain, &url, "test/1", 10, &stop, &mut |_| Err(io::ErrorKind::StorageFull.into()));
     assert!(matches!(full, Err(FetchError::Sink(_))));
     thread.join().unwrap();
+}
+
+#[test]
+fn links_are_resolved_as_a_browser_does() {
+    let base = Url::parse("https://a.b:8443/opds/new/list.xml?page=2").unwrap();
+    for (link, expected) in [
+        ("https://c.d/x", "https://c.d/x"),
+        ("HTTP://C.D", "http://c.d/"),
+        ("//c.d:80/x?y", "https://c.d:80/x?y"),
+        ("/root/x#part", "https://a.b:8443/root/x"),
+        ("next", "https://a.b:8443/opds/new/next"),
+        ("./next/", "https://a.b:8443/opds/new/next/"),
+        ("../x/../y?q=../z", "https://a.b:8443/opds/y?q=../z"),
+        ("../../../../x", "https://a.b:8443/x"),
+        ("..", "https://a.b:8443/opds/"),
+        (".", "https://a.b:8443/opds/new/"),
+        ("?page=3", "https://a.b:8443/opds/new/list.xml?page=3"),
+        ("", "https://a.b:8443/opds/new/list.xml?page=2"),
+        ("#top", "https://a.b:8443/opds/new/list.xml?page=2"),
+        (" /\u{44f} b/%20<\"> ", "https://a.b:8443/%D1%8F%20b/%20%3C%22%3E"),
+        ("x/a:b", "https://a.b:8443/opds/new/x/a:b"),
+        ("/a\r\nHost: evil", "https://a.b:8443/a%0D%0AHost:%20evil"),
+    ] {
+        assert_eq!(base.join(link).map(|url| url.to_string()).as_deref(), Some(expected), "{link:?}");
+    }
+    for bad in ["mailto:a@b", "javascript:x", "ftp://a/", "http://\u{44f}/", "//", "http:/x"] {
+        assert_eq!(base.join(bad), None, "{bad:?}");
+    }
+    assert_eq!(Url::parse("http://a:80/b").unwrap().to_string(), "http://a/b");
+    assert_eq!(encode_query("a b&\u{44f}/~"), "a%20b%26%D1%8F%2F~");
+}
+
+#[test]
+fn a_password_goes_to_its_own_server_alone() {
+    let moved = |to: &str| answer(&format!("302 Found\nLocation: {to}\nContent-Length: 0"), b"");
+    let (other, other_thread) = server(vec![answer("200 OK\nContent-Length: 2", b"ok")]);
+    let (base, thread) = server(vec![moved("/next"), moved(&format!("{other}/file"))]);
+    let url = Url::parse(&base).unwrap();
+    let credentials = Basic::new(&url, "Aladdin", "open sesame");
+    assert!(!format!("{credentials:?}").contains("QWxh"));
+    let request = Request { url: &url, agent: "test/1", accept: "a/b", credentials: Some(&credentials), max: 10 };
+    struct Seen(Option<Start>, Vec<u8>);
+    impl Sink for Seen {
+        fn start(&mut self, start: &Start) -> io::Result<()> {
+            self.0 = Some(start.clone());
+            Ok(())
+        }
+        fn write(&mut self, data: &[u8]) -> io::Result<()> {
+            self.1.extend_from_slice(data);
+            Ok(())
+        }
+    }
+    let mut seen = Seen(None, Vec::new());
+    assert_eq!(fetch(&Plain, &request, &Arc::new(AtomicBool::new(false)), &mut seen).unwrap(), 2);
+    let start = seen.0.unwrap();
+    assert_eq!((start.url.to_string(), start.length), (format!("{other}/file"), Some(2)));
+    for request in thread.join().unwrap() {
+        assert!(request.contains("\r\nAccept: a/b\r\nAuthorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n"));
+    }
+    assert!(!other_thread.join().unwrap()[0].contains("Authorization"));
+    assert_eq!((base64(b""), base64(b"a"), base64(b"ab")), (String::new(), "YQ==".into(), "YWI=".into()));
 }

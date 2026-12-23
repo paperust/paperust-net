@@ -12,7 +12,7 @@ check:
 test:
     cargo test --workspace
 
-fuzz_targets := "http head chunked mdns ipp ipp_attributes raster localsend_json localsend_query calibre calibre_json sntp names"
+fuzz_targets := "http head chunked mdns ipp ipp_attributes raster localsend_json localsend_query calibre calibre_json sntp names opds"
 
 # cargo-fuzz wants nightly; RUSTC_BOOTSTRAP lets the stable rustc of the dev shell take its flags.
 # Without a sanitizer: the crate has no unsafe code, the fuzzer looks for panics, hangs and
@@ -21,7 +21,7 @@ fuzz_targets := "http head chunked mdns ipp ipp_attributes raster localsend_json
 # query, multipart forms), its head parser and chunk decoder, the mDNS responder, the IPP printer
 # (end to end, its attribute parser and its raster decoder), the LocalSend prepare-upload JSON and
 # request target, the Calibre session and its JSON scanner and discovery answer, the SNTP answer,
-# and the names and paths a browser or a sender gives. The seeds (fuzz/seeds.py, written to
+# the feeds, search descriptions and links of a catalog, and the names and paths a browser or a sender gives. The seeds (fuzz/seeds.py, written to
 # fuzz/seeds/) come from the test vectors; new inputs go to fuzz/corpus/<target>.
 # Findings land in fuzz/artifacts/<target>, logs in fuzz/logs.
 # Fuzz the targets in parallel for SECONDS (`just fuzz 60`, or only the named ones:

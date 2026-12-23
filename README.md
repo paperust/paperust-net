@@ -1,6 +1,6 @@
 # paperust-net
 
-Network services: HTTP server core, Calibre wireless device, LocalSend receiver, IPP printer, mDNS and SNTP.
+Network services: HTTP server core, Calibre wireless device, LocalSend receiver, IPP printer, OPDS catalogs, mDNS and SNTP.
 
 The network layer of [Paperust](https://github.com/paperust/paperust), an independent firmware
 for Xteink e-paper readers. The protocol cores do no I/O of their own: bytes come and go through
@@ -82,8 +82,18 @@ web file manager on top of the HTTP core is
 - **SNTP** client (`sntp`) for the clock.
 - **Downloads** (`fetch`): a `GET` that follows up to 5 redirects (never from `https` to `http`) and
   hands the body out in slices up to a size the caller sets; a body without a size is refused. TLS
-  is the platform's, through the `Connect` trait; `Plain` speaks `http` alone.
-- **Runners** (`http::server`, `calibre::net`, `localsend::net`, `ipp::net`, `sntp`): each service over
+  is the platform's, through the `Connect` trait; `Plain` speaks `http` alone. `fetch::fetch` takes
+  a `Request` with an `Accept` header and a password (`Basic`, sent to its own scheme, host and port
+  alone, also across redirects), and `Url::join` resolves the links of a document (RFC 3986).
+- **OPDS catalogs** (`opds`): `opds::feed` reads an OPDS 1.x feed or a single entry event by event,
+  at most 24 KiB of markup at a time, and gives a window of its entries (folders, books with the
+  formats the reader opens, or neither), the next part and the search (a template in the feed or
+  an OpenSearch description). A feed that breaks off gives what stood before. `opds::net::Driver`
+  runs one request at a time on a thread: a feed (up to 4 MiB) goes through a temporary file, a
+  book (up to 100 MiB) into the books folder as `Author - Title.epub`, a new name for each copy; its
+  first bytes must be those of its format. Not supported: OPDS 2.0 (JSON), facets, borrowing and
+  buying, Digest passwords.
+- **Runners** (`http::server`, `calibre::net`, `localsend::net`, `ipp::net`, `opds::net`, `sntp`): each service over
   `std::net` sockets on a thread with a stop flag; the main loop polls a `Link` (or steps a
   `Driver`) for updates from a bounded queue of 32, and `workers_running` tells when the card
   can be unmounted. `card::sweep` clears temporary files left by a power loss.

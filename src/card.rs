@@ -46,8 +46,8 @@ pub struct Card {
 }
 
 /// The names of temporary files and backups in the data folder: of web uploads, Calibre,
-/// LocalSend and printouts.
-const TEMPORARY_KINDS: [&str; 4] = ["upload", "calibre", "localsend", "ipp"];
+/// LocalSend, printouts and catalogs.
+const TEMPORARY_KINDS: [&str; 5] = ["upload", "calibre", "localsend", "ipp", "opds"];
 /// Entries of the data folder looked at by [`sweep`].
 const MAX_SWEPT_ENTRIES: usize = 1024;
 
@@ -255,6 +255,12 @@ impl Card {
         Ok(staged)
     }
 
+    /// A new temporary file named after `kind`, open for writing, and what removes it.
+    pub(crate) fn temporary_file(&self, kind: &str) -> io::Result<(Staged, File)> {
+        let (file, temporary) = self.temporary(kind)?;
+        Ok((Staged { temporary }, file))
+    }
+
     /// The file of the card path `path` as the target of a receive: not a folder.
     fn target(&self, path: &[u8]) -> io::Result<PathBuf> {
         let target = self.resolve(path)?;
@@ -299,6 +305,10 @@ pub struct Staged {
 }
 
 impl Staged {
+    pub(crate) fn path(&self) -> &Path {
+        &self.temporary
+    }
+
     /// Takes the place of the card path `path` as [`Incoming::commit`] does; `path` must not
     /// be a folder. On failure the temporary file stays with `self`.
     pub fn place(&self, card: &Card, path: &[u8]) -> io::Result<()> {
