@@ -411,12 +411,11 @@ impl Driver {
         wanted: Option<u32>,
         start: impl FnOnce() -> Option<(Options, Job)>,
     ) -> Option<(u32, Update)> {
+        if self.running.as_ref().is_some_and(|link| wanted != Some(link.id)) {
+            self.stop();
+        }
         if let Some(link) = &mut self.running {
             let id = link.id;
-            if wanted != Some(id) {
-                link.stopped = true;
-                link.stop.store(true, Ordering::Relaxed);
-            }
             loop {
                 let update = match link.updates.try_recv() {
                     Ok(update) => update,
@@ -450,6 +449,15 @@ impl Driver {
                 self.answered = Some(id);
                 Some((id, Update::Failed(Failure::Network)))
             }
+        }
+    }
+
+    /// Stops the request, if one runs, without waiting for it to end: [`crate::workers_running`]
+    /// tells when it did. A book it stored is still told by [`Driver::step`].
+    pub fn stop(&mut self) {
+        if let Some(link) = &mut self.running {
+            link.stopped = true;
+            link.stop.store(true, Ordering::Relaxed);
         }
     }
 
