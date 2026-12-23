@@ -6,6 +6,7 @@
 //! checked by [`crate::fetch::Url`], and a book's name is made safe for the card. OPDS 2.0 (JSON),
 //! facets, borrowing, buying and Digest passwords are not supported.
 
+mod clean;
 pub mod feed;
 pub mod net;
 

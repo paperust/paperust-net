@@ -210,13 +210,41 @@ impl Task {
             checked: 0,
         };
         self.fetch(&url, "*/*", MAX_BOOK, &mut book)?;
-        let (incoming, path) = book.finish().map_err(|error| failure(FetchError::Sink(error)))?;
+        let (mut incoming, mut place) = book.finish().map_err(|error| failure(FetchError::Sink(error)))?;
         // Dropped without a commit, the file goes.
         if self.stop.load(Ordering::Relaxed) {
             return Err(Failure::Network);
         }
+        // Another file may have come to its place meanwhile.
+        place.find(&self.card).map_err(|_| Failure::Card)?;
+        incoming.redirect(&self.card, &place.path).map_err(|_| Failure::Card)?;
         incoming.commit().map_err(|_| Failure::Card)?;
-        Ok(Update::Saved { path })
+        Ok(Update::Saved { path: place.path })
+    }
+}
+
+/// Where a book goes.
+struct Place {
+    folder: String,
+    /// Without the ending of the format.
+    name: String,
+    format: Format,
+    /// The card path, numbered if the card has another file of this name.
+    path: String,
+}
+
+impl Place {
+    /// Finds the first free path.
+    fn find(&mut self, card: &Card) -> io::Result<()> {
+        for copy in 0..=MAX_COPIES {
+            let Some(name) = copy_name(&self.name, self.format, copy) else { continue };
+            let Some(path) = append_path_component(&self.folder, &name) else { continue };
+            if !card.resolve(path.as_bytes())?.exists() {
+                self.path = path;
+                return Ok(());
+            }
+        }
+        Err(io::ErrorKind::AlreadyExists.into())
     }
 }
 
@@ -231,7 +259,7 @@ struct Book<'a> {
     title: &'a str,
     /// The start of the book, until it tells the format.
     head: Vec<u8>,
-    incoming: Option<(Incoming, String)>,
+    incoming: Option<(Incoming, Place)>,
     received: u64,
     total: Option<u64>,
     told: Option<Instant>,
@@ -249,23 +277,15 @@ impl Book<'_> {
             std::fs::create_dir_all(self.task.card.resolve(folder.as_bytes())?)?;
         }
         let name = file_name(self.author, self.title, format);
-        let mut path = None;
-        for copy in 0..=MAX_COPIES {
-            let Some(name) = copy_name(&name, format, copy) else { continue };
-            let Some(candidate) = append_path_component(&folder, &name) else { continue };
-            if !self.task.card.resolve(candidate.as_bytes())?.exists() {
-                path = Some(candidate);
-                break;
-            }
-        }
-        let path = path.ok_or(io::ErrorKind::AlreadyExists)?;
-        let mut incoming = self.task.card.incoming(path.as_bytes(), KIND)?;
+        let mut place = Place { folder, name, format, path: String::new() };
+        place.find(&self.task.card)?;
+        let mut incoming = self.task.card.incoming(place.path.as_bytes(), KIND)?;
         incoming.write_all(&std::mem::take(&mut self.head))?;
-        self.incoming = Some((incoming, path));
+        self.incoming = Some((incoming, place));
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<(Incoming, String)> {
+    fn finish(mut self) -> io::Result<(Incoming, Place)> {
         if self.incoming.is_none() {
             self.open()?;
         }
@@ -273,7 +293,8 @@ impl Book<'_> {
     }
 
     fn tell(&mut self) {
-        if self.told.is_none_or(|told| told.elapsed() >= PROGRESS_EVERY) {
+        let due = self.told.is_none_or(|told| told.elapsed() >= PROGRESS_EVERY);
+        if due && !self.task.stop.load(Ordering::Relaxed) {
             self.told = Some(Instant::now());
             self.task.updates.offer(Update::Progress { received: self.received, total: self.total });
         }
@@ -366,6 +387,8 @@ struct Link {
     id: u32,
     /// No longer wanted: it ends, and is not the request `id` any more if that is asked again.
     stopped: bool,
+    /// A book stored before the stop, to be told yet.
+    saved: Option<Update>,
     updates: Receiver<Update>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -388,7 +411,7 @@ impl Link {
                 }
             }
         })?;
-        Ok(Self { id, stopped: false, updates, stop, thread })
+        Ok(Self { id, stopped: false, saved: None, updates, stop, thread })
     }
 }
 
@@ -416,6 +439,10 @@ impl Driver {
         }
         if let Some(link) = &mut self.running {
             let id = link.id;
+            if let Some(saved) = link.saved.take() {
+                self.answered = Some(id);
+                return Some((id, saved));
+            }
             loop {
                 let update = match link.updates.try_recv() {
                     Ok(update) => update,
@@ -458,6 +485,12 @@ impl Driver {
         if let Some(link) = &mut self.running {
             link.stopped = true;
             link.stop.store(true, Ordering::Relaxed);
+            // Room for the last word of the thread, which waits for it.
+            while let Ok(update) = link.updates.try_recv() {
+                if matches!(update, Update::Saved { .. }) {
+                    link.saved = Some(update);
+                }
+            }
         }
     }
 

@@ -315,7 +315,8 @@ pub fn sanitize_file_name(input: &[u8], cap: usize) -> Option<Vec<u8>> {
         Some(slash) => input.get(slash + 1..).unwrap_or(&[]),
         None => input,
     };
-    let leading = base.iter().take_while(|byte| **byte == b'.' || **byte == b' ').count();
+    // `"...And` would be a hidden name without its quote.
+    let leading = base.iter().take_while(|byte| matches!(**byte, b'.' | b' ') || is_unsafe_name_byte(**byte)).count();
     let base = base.get(leading..).unwrap_or(&[]);
 
     let mut name: Vec<u8> =

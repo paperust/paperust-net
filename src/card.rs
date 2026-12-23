@@ -334,6 +334,13 @@ impl Incoming {
         }
     }
 
+    /// Takes the place `path` of `card` instead of the one it was started for.
+    pub(crate) fn redirect(&mut self, card: &Card, path: &str) -> io::Result<()> {
+        self.target = card.target(path.as_bytes())?;
+        self.path = path.to_string();
+        Ok(())
+    }
+
     /// The file is complete: written out (a failed sync fails it) and renamed over its place,
     /// an earlier copy kept aside until then (FAT does not rename over a file) and put back if
     /// that fails (`UploadState::finish`). On failure only the temporary file goes.
