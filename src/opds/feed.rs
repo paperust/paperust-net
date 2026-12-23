@@ -6,6 +6,7 @@ use std::io::{self, BufRead, Read};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
+use super::clean::Clean;
 use crate::fetch::{Url, encode_query};
 
 /// The longest texts kept, in bytes; longer ones are cut.
@@ -18,9 +19,9 @@ pub const MAX_LINK: usize = 1024;
 pub const MAX_DOWNLOADS: usize = 6;
 /// Bytes of texts and links kept for one page, whatever the number of entries asked for.
 pub const MAX_PAGE_BYTES: usize = 24 * 1024;
-/// Markup read for one event: a longer text or element ends the feed there. The smallest device
-/// holds it in memory whole.
-const MAX_EVENT: usize = 24 * 1024;
+/// Markup read for one event: a tag with more attributes ends the feed there. The smallest device
+/// holds it in memory whole; [`Clean`] cuts long texts and values before.
+const MAX_EVENT: usize = 8 * 1024;
 const MAX_DEPTH: usize = 64;
 
 /// A window of a feed.
@@ -157,7 +158,8 @@ impl Format {
 pub struct NotAFeed;
 
 /// Reads the feed at `url` from `source`: `count` of its entries after the first `skip`. A feed that
-/// breaks off, or that is not XML from some place on, gives what stood before.
+/// breaks off, or that is not XML from some place on, gives what stood before; what follows it is
+/// not looked at.
 pub fn parse(source: impl BufRead, url: &Url, skip: usize, count: usize) -> Result<Page, NotAFeed> {
     let mut reader = xml_reader(source);
     let mut buffer = Vec::new();
@@ -168,6 +170,8 @@ pub fn parse(source: impl BufRead, url: &Url, skip: usize, count: usize) -> Resu
     let mut root = Root::None;
     let mut text = Text::None;
     let mut author_depth = None;
+    // Links are relative to `xml:base`, if the feed has one.
+    let mut base = url.clone();
     while let Some(event) = next_event(&mut reader, &mut buffer) {
         match &event {
             Event::Start(element) => {
@@ -183,6 +187,9 @@ pub fn parse(source: impl BufRead, url: &Url, skip: usize, count: usize) -> Resu
                         b"entry" => Root::Entry,
                         _ => return Err(NotAFeed),
                     };
+                    if let Some(own) = attribute(element, b"xml:base").and_then(|own| url.join(&own)) {
+                        base = own;
+                    }
                     if root == Root::Entry {
                         draft = Some(Draft::default());
                     }
@@ -199,9 +206,9 @@ pub fn parse(source: impl BufRead, url: &Url, skip: usize, count: usize) -> Resu
                         }
                         text = Text::Author(depth);
                     }
-                    (b"link", Some(draft)) if depth == inside => draft.link(element, url),
+                    (b"link", Some(draft)) if depth == inside => draft.link(element, &base),
                     (b"title", None) if depth == 2 => text = Text::Feed(depth),
-                    (b"link", None) if depth == 2 => feed_link(&mut page, element, url),
+                    (b"link", None) if depth == 2 => feed_link(&mut page, element, &base),
                     _ => {}
                 }
             }
@@ -231,6 +238,9 @@ pub fn parse(source: impl BufRead, url: &Url, skip: usize, count: usize) -> Resu
                     }
                 }
                 depth = depth.saturating_sub(1);
+                if depth == 0 && root != Root::None {
+                    break;
+                }
             }
             event => {
                 if let Some(more) = event_text(event) {
@@ -260,8 +270,16 @@ pub fn parse_search(source: impl BufRead) -> Option<String> {
     let mut reader = xml_reader(source);
     let mut buffer = Vec::new();
     let mut found = None;
+    let mut depth = 0usize;
     while let Some(event) = next_event(&mut reader, &mut buffer) {
+        if matches!(event, Event::End(_)) {
+            depth = depth.saturating_sub(1);
+        }
         let Event::Start(element) = &event else { continue };
+        depth += 1;
+        if depth > MAX_DEPTH {
+            break;
+        }
         if local_name(element.name().as_ref().as_bytes()) != b"Url" {
             continue;
         }
@@ -350,8 +368,7 @@ impl Draft {
     fn link(&mut self, element: &BytesStart, base: &Url) {
         let rel = attribute(element, b"rel").unwrap_or_default();
         let media_type = attribute(element, b"type").unwrap_or_default();
-        let Some(url) = attribute(element, b"href").and_then(|href| base.join(&href)) else { return };
-        let url = url.to_string();
+        let Some(url) = attribute(element, b"href").and_then(|href| joined(base, &href)) else { return };
         if let Some(kind) = rel.strip_prefix(ACQUISITION) {
             self.acquisition = true;
             if matches!(kind, "" | "/" | "/open-access")
@@ -413,19 +430,26 @@ impl Entry {
     }
 }
 
+/// Where `href` leads; none if that is longer than [`MAX_LINK`] once percent-encoded.
+fn joined(base: &Url, href: &str) -> Option<String> {
+    base.join(href).map(|url| url.to_string()).filter(|url| url.len() <= MAX_LINK)
+}
+
 /// A link of the feed itself.
 fn feed_link(page: &mut Page, element: &BytesStart, base: &Url) {
     let rel = attribute(element, b"rel").unwrap_or_default();
     let Some(href) = attribute(element, b"href") else { return };
     match rel.as_str() {
-        "next" => page.next = base.join(&href).map(|url| url.to_string()),
+        "next" => page.next = joined(base, &href),
         "search" => {
             let media_type = attribute(element, b"type").unwrap_or_default().to_ascii_lowercase();
-            if href.contains(TERMS) {
+            if media_type.starts_with("text/html") {
+                // The search of the site, which gives a page and no feed.
+            } else if href.contains(TERMS) {
                 // A template says at once what a description says in another document.
                 page.search = Some(Search::Template(href));
             } else if media_type.starts_with("application/opensearchdescription+xml") && page.search.is_none() {
-                page.search = base.join(&href).map(|url| Search::Description(url.to_string()));
+                page.search = joined(base, &href).map(Search::Description);
             }
         }
         _ => {}
@@ -463,12 +487,14 @@ impl<R: BufRead> BufRead for Budget<R> {
     }
 }
 
-fn xml_reader<R: BufRead>(source: R) -> Reader<Budget<R>> {
-    let mut reader = Reader::from_reader(Budget { source, left: MAX_EVENT });
+fn xml_reader<R: BufRead>(source: R) -> Reader<Budget<Clean<R>>> {
+    let mut reader = Reader::from_reader(Budget { source: Clean::new(source), left: MAX_EVENT });
     let config = reader.config_mut();
     config.expand_empty_elements = true;
     config.check_end_names = false;
     config.allow_unmatched_ends = true;
+    // `Tom & Jerry`.
+    config.allow_dangling_amp = true;
     reader
 }
 

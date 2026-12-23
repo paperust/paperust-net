@@ -60,7 +60,7 @@ impl Url {
             Some((host, port)) => (host, port.parse().ok().filter(|_| port.bytes().all(|b| b.is_ascii_digit()))?),
             None => (authority, if tls { 443 } else { 80 }),
         };
-        let in_host = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-');
+        let in_host = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_');
         if host.is_empty() || host.len() > 253 || !host.bytes().all(in_host) {
             return None;
         }
@@ -184,9 +184,12 @@ impl Basic {
         Self { origin: url.clone(), credentials: base64(format!("{user}:{password}").as_bytes()) }
     }
 
-    /// The header for a request to `url`: empty for another server.
+    /// The header for a request to `url`: empty for another server. The same host over TLS after a
+    /// redirect, both at the ports of their schemes, is the same server.
     fn header(&self, url: &Url) -> String {
-        if self.origin.same_origin(url) {
+        let own = &self.origin;
+        let upgraded = !own.tls && url.tls && own.host == url.host && (own.port, url.port) == (80, 443);
+        if own.same_origin(url) || upgraded {
             format!("Authorization: Basic {}\r\n", self.credentials)
         } else {
             String::new()

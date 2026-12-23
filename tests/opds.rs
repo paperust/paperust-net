@@ -363,3 +363,73 @@ fn a_request_no_longer_wanted_ends_and_the_next_one_waits_for_it() {
     }
     assert!(root.clean());
 }
+
+#[test]
+fn a_feed_with_slips_is_read_to_its_end() {
+    let entry = "<entry><title>One</title></entry>";
+    let titles = |feed: &[u8]| -> Vec<String> {
+        let page = parse(feed, &base(), 0, 50).unwrap();
+        page.entries.into_iter().map(|entry| entry.title).collect()
+    };
+    let feed = format!("<feed>{entry}<entry><title>Tom & Jerry</title></entry>{entry}</feed><br/>\n<b>Warning</b>");
+    assert_eq!(titles(feed.as_bytes()), ["One", "Tom & Jerry", "One"]);
+    let mut other =
+        b"<?xml version='1.0' encoding='windows-1251'?><feed><entry><title>\xCA\xED</title></entry>".to_vec();
+    other.extend_from_slice(format!("{entry}</feed>").as_bytes());
+    assert_eq!(titles(&other), ["??", "One"]);
+    // What is too long to keep does not end the feed.
+    let long = "a".repeat(100_000);
+    let feed = format!(
+        "<feed><entry><title>T</title><content><![CDATA[{long}]]></content><link rel='http://opds-spec.org/image'
+         href='data:{long}'/></entry><{long} {long}='{long}'>{long}</{long}><!--{long}-->{entry}</feed>"
+    );
+    assert_eq!(titles(feed.as_bytes()), ["T", "One"]);
+
+    let page = read("<feed xml:base='http://h/other/'><link rel='next' href='n'/></feed>", 0, 9).unwrap();
+    assert_eq!(page.next.as_deref(), Some("http://h/other/n"));
+    let search = "<feed><link rel='search' type='application/opensearchdescription+xml' href='/osd'/>
+        <link rel='search' type='text/html' href='/web?q={searchTerms}'/></feed>";
+    assert_eq!(read(search, 0, 9).unwrap().search, Some(Search::Description("http://host:8080/osd".into())));
+}
+
+/// A server that sends the start of a book, calls `hook` and sends the rest; what the driver ends
+/// with.
+fn book_while(root: &Root, author: &str, title: &str, hook: impl FnOnce() + Send + 'static) -> Update {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 1000]);
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1004\r\n\r\nPK\x03\x04").unwrap();
+        stream.write_all(&[1; 500]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        hook();
+        stream.write_all(&[1; 500]).unwrap();
+    });
+    let job = Job::Book { url, format: Format::Epub, author: author.into(), title: title.into() };
+    let mut driver = Driver::default();
+    let update = loop {
+        match driver.step(Some(1), || Some((root.options(), job.clone()))) {
+            None | Some((_, Update::Progress { .. })) => std::thread::sleep(Duration::from_millis(5)),
+            Some((_, update)) => break update,
+        }
+    };
+    server.join().unwrap();
+    update
+}
+
+#[test]
+fn a_book_finds_a_name_of_its_own() {
+    let root = Root::new();
+    std::fs::create_dir_all(root.0.join("books")).unwrap();
+    let saved = |path: &str| Update::Saved { path: path.into() };
+    let quoted = "\"...And Ladies of the Club\"";
+    assert_eq!(book_while(&root, "", quoted, || {}), saved("/books/And Ladies of the Club.epub"));
+    assert_eq!(book_while(&root, "?.x", "T", || {}), saved("/books/x - T.epub"));
+    let other = root.0.join("books/A - B.epub");
+    let place = other.clone();
+    let hook = move || std::fs::write(&place, "another").unwrap();
+    assert_eq!(book_while(&root, "A", "B", hook), saved("/books/A - B (1).epub"));
+    assert_eq!(std::fs::read(&other).unwrap(), b"another");
+    assert!(root.clean());
+}
