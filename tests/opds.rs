@@ -352,6 +352,10 @@ fn a_request_no_longer_wanted_ends_and_the_next_one_waits_for_it() {
     std::thread::sleep(Duration::from_millis(50));
     // Another request: the first one's answer is never given.
     assert!(matches!(answer(&mut driver, 2, &options, &job("/")), Update::Page(_)));
+    // Stopped and wanted again before it ended, as when a lost link is back: asked anew.
+    assert_eq!(driver.step(Some(3), || Some((options.clone(), job("/slow")))), None);
+    assert_eq!(driver.step(None, || panic!()), None);
+    assert!(matches!(answer(&mut driver, 3, &options, &job("/slow")), Update::Page(_)));
     let deadline = Instant::now() + Duration::from_secs(5);
     while driver.running() {
         assert_eq!(driver.step(None, || panic!()), None);
