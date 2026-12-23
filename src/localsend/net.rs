@@ -1,10 +1,14 @@
 //! The LocalSend receiver over real sockets (`std::net`), for the firmware and the simulator
 //! alike: the port of the transport of `LocalsendApp.cpp`. Multicast announces
-//! (`224.0.0.167:53317`, three at start and an answer to each sender's announce) and the plain
-//! HTTP server of the v2 API on port 53317 (`"protocol":"http"`: the sender must have
-//! encryption off, as in C++), one client at a time, on a thread of its own with a stop flag;
+//! (`224.0.0.167:53317`, three at start and an answer to each sender's announce) and the
+//! server of the v2 API on port 53317, one client at a time, on a thread of its own with a stop
+//! flag;
 //! the main loop polls [`Link::poll`] for [`Update`]s and drops the [`Link`] to stop it, which
 //! waits for the thread (at most [`JOIN_WAIT`]).
+//!
+//! The protocol is the one the announce names, whatever the sender's own setting: plain HTTP as
+//! in C++, or HTTPS when the platform gives the receiver its TLS ([`Options::tls`]). The port
+//! then takes both, told apart by the first byte: a sender that knows no announce tries its own.
 //!
 //! Everything from the network is hostile. The head has the HTTP core's limits
 //! ([`crate::http_core::MAX_HEAD`], [`crate::http_core::MAX_HEADERS`]), the target at most
@@ -16,7 +20,7 @@
 //! file token and the sender's address by the core.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -28,7 +32,7 @@ use super::http::{MAX_TARGET_LEN, Route, match_route, query_param};
 use super::json::{Prepare, parse_prepare};
 use super::service::{IncomingFile, MAX_FILES, PrepareStatus, Service, make_collision_name};
 use crate::card::{Card, FreeSpace};
-use crate::http_core::{Body, Conn, Framing, Socket, reason};
+use crate::http_core::{Body, Conn, Framing, Socket, Transport, reason};
 use crate::worker::{self, Updates, Worker};
 
 /// `LOCALSEND_PORT`: HTTP and multicast.
@@ -65,18 +69,35 @@ const MAX_COLLISION: i32 = 99;
 const IDLE_TICK: Duration = Duration::from_millis(20);
 /// Progress is reported at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_secs(1);
-/// The stack of the receiver thread; the JSON scanner nests at most ten deep.
+/// The first bytes of a connection must come within this.
+const FIRST_BYTE_WAIT: Duration = Duration::from_secs(5);
+/// The first byte of a TLS connection: the type of a handshake record.
+const TLS_HANDSHAKE: u8 = 0x16;
+/// The stack of the receiver thread, the handshake of [`Tls`] included; the JSON scanner nests
+/// at most ten deep.
 const STACK_SIZE: usize = 24 * 1024;
 
+/// The TLS of the receiver, which the platform brings.
+pub trait Tls: Send + Sync {
+    /// The SHA-256 of the server's certificate (DER) in upper-case hex: the device's fingerprint,
+    /// which senders hold the certificate against.
+    fn fingerprint(&self) -> String;
+
+    /// Does the handshake on `stream` as the server, on the receiver's thread. The handshake is
+    /// bounded, and every wait, of the connection too, ends when `stop` is set.
+    fn accept(&self, stream: TcpStream, stop: &Arc<AtomicBool>) -> io::Result<Box<dyn Transport>>;
+}
+
 /// What a receiver needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     /// The mount point of the card.
     pub card: PathBuf,
     /// The receive folder from the card's root ([`RECEIVE_DIR`]).
     pub folder: String,
     pub alias: String,
-    /// Identifies the device to senders across sessions (C++: from the MAC address).
+    /// Identifies the device to senders across sessions (C++: from the MAC address); with
+    /// [`Options::tls`] its fingerprint does instead.
     pub fingerprint: String,
     /// The HTTP server's address.
     pub listen: SocketAddrV4,
@@ -92,6 +113,8 @@ pub struct Options {
     /// Measures the card's free space: files that would leave less than
     /// [`crate::card::FREE_RESERVE`] are refused. `None` sets no limit.
     pub free_space: Option<FreeSpace>,
+    /// Announces HTTPS and takes it, beside plain HTTP. `None` takes HTTP only.
+    pub tls: Option<Arc<dyn Tls>>,
 }
 
 impl Options {
@@ -110,6 +133,7 @@ impl Options {
             group_interface: Some(interface),
             clock: None,
             free_space: None,
+            tls: None,
         }
     }
 }
@@ -134,8 +158,8 @@ fn shown(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).chars().filter(|c| !c.is_control()).collect()
 }
 
-/// A client connection: the HTTP core's, over a socket that sees the stop flag.
-type Client<'a> = Conn<Socket<'a>>;
+/// A client connection: the HTTP core's, over a transport that sees the stop flag.
+type Client<'a> = Conn<Box<dyn Transport + 'a>>;
 
 /// `sendEmpty`.
 fn empty(client: &mut Client<'_>, code: u16) {
@@ -157,7 +181,7 @@ fn json(client: &mut Client<'_>, code: u16, body: &[u8]) {
 
 /// Hands the whole `body` to `sink` piece by piece; false when it does not all come, its
 /// framing fails or `sink` refuses a piece.
-fn stream_body(body: &mut Body<'_, Socket<'_>>, mut sink: impl FnMut(&[u8]) -> bool) -> bool {
+fn stream_body(body: &mut Body<'_, Box<dyn Transport + '_>>, mut sink: impl FnMut(&[u8]) -> bool) -> bool {
     loop {
         match body.fill_buf() {
             Ok([]) => return body.is_done(),
@@ -170,6 +194,29 @@ fn stream_body(body: &mut Body<'_, Socket<'_>>, mut sink: impl FnMut(&[u8]) -> b
             }
             Err(_) => return false,
         }
+    }
+}
+
+/// The plain connection, shut down both ways when the client is done with.
+struct Plain(Socket<'static>);
+
+impl Transport for Plain {
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
+        self.0.read_within(buf, wait)
+    }
+
+    fn write_within(&mut self, data: &[u8], wait: Duration) -> io::Result<()> {
+        self.0.write_within(data, wait)
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.0.is_stopped()
+    }
+}
+
+impl Drop for Plain {
+    fn drop(&mut self) {
+        let _ = self.0.stream().shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -229,11 +276,11 @@ impl Server {
             match listener.accept() {
                 Ok((stream, SocketAddr::V4(peer))) => {
                     let _ = stream.set_nodelay(true);
-                    let socket =
-                        Socket::new(stream).with_stop(Arc::clone(&self.stop)).with_stop_grace(STOPPED_WRITE_WAIT);
-                    let mut client = Conn::new(socket).with_budget(CONNECTION_BUDGET, 0).with_write_wait(WRITE_WAIT);
-                    self.serve(&mut client, &peer.ip().to_string());
-                    let _ = client.into_inner().into_inner().shutdown(std::net::Shutdown::Both);
+                    if let Some(transport) = self.transport(stream) {
+                        let mut client =
+                            Conn::new(transport).with_budget(CONNECTION_BUDGET, 0).with_write_wait(WRITE_WAIT);
+                        self.serve(&mut client, &peer.ip().to_string());
+                    }
                     // The next sender may be waiting in the backlog: no idle wait.
                     continue;
                 }
@@ -249,6 +296,39 @@ impl Server {
             }
             std::thread::sleep(IDLE_TICK);
         }
+    }
+
+    /// The connection a client opened: over TLS if it starts so and the receiver has it. `None`
+    /// when nothing comes or the handshake fails.
+    fn transport(&self, stream: TcpStream) -> Option<Box<dyn Transport>> {
+        if let Some(tls) = &self.options.tls
+            && self.first_byte(&stream)? == TLS_HANDSHAKE
+        {
+            return tls.accept(stream, &self.stop).ok();
+        }
+        let socket = Socket::new(stream).with_stop(Arc::clone(&self.stop)).with_stop_grace(STOPPED_WRITE_WAIT);
+        Some(Box::new(Plain(socket)))
+    }
+
+    /// The first byte of `stream`, left there; `None` when none comes in time.
+    fn first_byte(&self, stream: &TcpStream) -> Option<u8> {
+        let deadline = Instant::now() + FIRST_BYTE_WAIT;
+        let mut byte = [0u8];
+        stream.set_nonblocking(false).ok()?;
+        stream.set_read_timeout(Some(STOP_CHECK)).ok()?;
+        while !self.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+            match stream.peek(&mut byte) {
+                Ok(0) => return None,
+                Ok(_) => return Some(byte[0]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(_) => return None,
+            }
+        }
+        None
     }
 
     /// `serveClient`.
@@ -446,7 +526,10 @@ pub struct Link {
 impl Link {
     /// Opens the sockets (an error if the port or the group cannot be had) and starts the
     /// receiver.
-    pub fn start(options: Options) -> io::Result<Self> {
+    pub fn start(mut options: Options) -> io::Result<Self> {
+        if let Some(tls) = &options.tls {
+            options.fingerprint = tls.fingerprint();
+        }
         let listener = TcpListener::bind(options.listen)?;
         listener.set_nonblocking(true)?;
         let udp = UdpSocket::bind(options.discovery)?;
@@ -458,6 +541,7 @@ impl Link {
         let discovery_port = udp.local_addr()?.port();
         let rng: fn() -> u32 = crate::random_word;
         let service = Service::new(&options.alias, &options.fingerprint, port, rng);
+        let service = if options.tls.is_some() { service.with_https() } else { service };
         let stop = Arc::new(AtomicBool::new(false));
         let (sender, updates) = worker::queue(&stop);
         let receiver = Server {

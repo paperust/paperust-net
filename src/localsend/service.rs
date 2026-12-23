@@ -69,6 +69,7 @@ pub struct Service<R> {
     alias: String,
     fingerprint: String,
     port: u16,
+    protocol: &'static str,
     rng: R,
     active: bool,
     last_activity_ms: u32,
@@ -89,6 +90,7 @@ impl<R: FnMut() -> u32> Service<R> {
             alias: alias.to_string(),
             fingerprint: fingerprint.to_string(),
             port,
+            protocol: "http",
             rng,
             active: false,
             last_activity_ms: 0,
@@ -96,6 +98,12 @@ impl<R: FnMut() -> u32> Service<R> {
             sender_ip: Vec::new(),
             entries: Vec::new(),
         }
+    }
+
+    /// Announces `https`: the server takes TLS, and the fingerprint is that of its certificate.
+    pub fn with_https(mut self) -> Self {
+        self.protocol = "https";
+        self
     }
 
     /// `expired`: the idle time, wrapping with the 32-bit millisecond clock.
@@ -120,8 +128,8 @@ impl<R: FnMut() -> u32> Service<R> {
     pub fn build_announce(&self, announce: bool, cap: usize) -> Option<Vec<u8>> {
         let text = format!(
             "{{\"alias\":\"{}\",\"version\":\"2.0\",\"deviceModel\":\"PapyriX\",\"deviceType\":\"headless\",\
-             \"fingerprint\":\"{}\",\"port\":{},\"protocol\":\"http\",\"download\":false,\"announce\":{}}}",
-            self.alias, self.fingerprint, self.port, announce
+             \"fingerprint\":\"{}\",\"port\":{},\"protocol\":\"{}\",\"download\":false,\"announce\":{}}}",
+            self.alias, self.fingerprint, self.port, self.protocol, announce
         );
         fitting(text, cap)
     }
