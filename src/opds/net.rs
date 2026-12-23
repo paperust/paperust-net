@@ -364,6 +364,8 @@ fn copy_name(name: &str, format: Format, copy: i32) -> Option<String> {
 /// A request on its thread.
 struct Link {
     id: u32,
+    /// No longer wanted: it ends, and is not the request `id` any more if that is asked again.
+    stopped: bool,
     updates: Receiver<Update>,
     stop: Arc<AtomicBool>,
     thread: JoinHandle<()>,
@@ -386,7 +388,7 @@ impl Link {
                 }
             }
         })?;
-        Ok(Self { id, updates, stop, thread })
+        Ok(Self { id, stopped: false, updates, stop, thread })
     }
 }
 
@@ -402,30 +404,32 @@ impl Driver {
     /// Starts the request `wanted`, a number the caller gives each request, when nothing else runs,
     /// and gives its news with that number. A request no longer wanted is stopped; it may still end
     /// later (a name being looked up cannot be stopped), and the next one starts only then: two
-    /// never share the memory. A book stored just before the stop is still told.
+    /// never share the memory. A book stored just before the stop is still told. A request wanted
+    /// again after a stop, as when a lost link is back, starts anew.
     pub fn step(
         &mut self,
         wanted: Option<u32>,
         start: impl FnOnce() -> Option<(Options, Job)>,
     ) -> Option<(u32, Update)> {
-        if let Some(link) = &self.running {
+        if let Some(link) = &mut self.running {
             let id = link.id;
-            let current = wanted == Some(id);
-            if !current {
+            if wanted != Some(id) {
+                link.stopped = true;
                 link.stop.store(true, Ordering::Relaxed);
             }
             loop {
                 let update = match link.updates.try_recv() {
                     Ok(update) => update,
                     Err(TryRecvError::Empty) => return None,
-                    Err(TryRecvError::Disconnected) if self.answered == Some(id) || !current => break,
+                    Err(TryRecvError::Disconnected) if self.answered == Some(id) || link.stopped => break,
                     // The thread went away without a word.
                     Err(TryRecvError::Disconnected) => Update::Failed(Failure::Network),
                 };
-                if !matches!(update, Update::Progress { .. }) {
+                let saved = matches!(update, Update::Saved { .. });
+                if saved || !link.stopped && !matches!(update, Update::Progress { .. }) {
                     self.answered = Some(id);
                 }
-                if current || matches!(update, Update::Saved { .. }) {
+                if saved || !link.stopped {
                     return Some((id, update));
                 }
             }

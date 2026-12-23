@@ -391,6 +391,14 @@ impl Draft {
     }
 }
 
+impl Page {
+    /// About how much memory it takes.
+    pub fn bytes(&self) -> usize {
+        let links = self.url.len() + self.title.len() + self.next.as_ref().map_or(0, String::len);
+        size_of::<Self>() + links + self.entries.iter().map(Entry::bytes).sum::<usize>()
+    }
+}
+
 impl Entry {
     /// The bytes of its texts and links.
     fn bytes(&self) -> usize {
