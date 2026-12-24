@@ -227,7 +227,7 @@ them must be present) and run `nix develop -c just siblings` once in the
 configuration as `.cargo/config.toml` in the parent directory, which patches the git
 dependencies to the sibling checkouts and sets the test-data directories that tests read from
 other repositories. See [Development setup](https://github.com/paperust/paperust#development-setup)
-and [Library repositories](https://paperust-site.paperust.workers.dev/developers/building/#library-repositories).
+and [Library repositories](https://paperust.com/developers/building/#library-repositories).
 
 The tests of this crate read none of the test-data directories (`PAPERUST_FORMATS_DIR`,
 `PAPERUST_IMAGE_DIR`).
@@ -331,16 +331,16 @@ Used by [paperust](https://github.com/paperust/paperust): paperust-web, the firm
 
 ## Documentation
 
-- [Architecture: repositories](https://paperust-site.paperust.workers.dev/developers/architecture/#repositories)
-- [Architecture: the application](https://paperust-site.paperust.workers.dev/developers/architecture/#the-application)
-- [Features: network](https://paperust-site.paperust.workers.dev/features/#network)
-- [Wi-Fi and file transfer](https://paperust-site.paperust.workers.dev/guides/wifi-file-transfer/)
-- [Calibre](https://paperust-site.paperust.workers.dev/guides/calibre/)
-- [LocalSend](https://paperust-site.paperust.workers.dev/guides/localsend/)
-- [Printing](https://paperust-site.paperust.workers.dev/guides/printing/)
-- [Clock: time sync](https://paperust-site.paperust.workers.dev/guides/clock/#time-sync)
-- [Simulator: network in the simulator](https://paperust-site.paperust.workers.dev/developers/simulator/#network-in-the-simulator)
-- [Verification: fuzzing](https://paperust-site.paperust.workers.dev/developers/verification/#fuzzing)
+- [Architecture: repositories](https://paperust.com/developers/architecture/#repositories)
+- [Architecture: the application](https://paperust.com/developers/architecture/#the-application)
+- [Features: network](https://paperust.com/features/#network)
+- [Wi-Fi and file transfer](https://paperust.com/guides/wifi-file-transfer/)
+- [Calibre](https://paperust.com/guides/calibre/)
+- [LocalSend](https://paperust.com/guides/localsend/)
+- [Printing](https://paperust.com/guides/printing/)
+- [Clock: time sync](https://paperust.com/guides/clock/#time-sync)
+- [Simulator: network in the simulator](https://paperust.com/developers/simulator/#network-in-the-simulator)
+- [Verification: fuzzing](https://paperust.com/developers/verification/#fuzzing)
 
 ## License
 
