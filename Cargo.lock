@@ -84,7 +84,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[patch.unused]]
+name = "paperust-fonts"
+version = "0.0.0"
+
+[[patch.unused]]
 name = "paperust-hyphen"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-drivers"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-doc"
+version = "0.0.0"
+
+[[patch.unused]]
+name = "paperust-layout"
 version = "0.0.0"
 
 [[patch.unused]]
@@ -93,20 +109,4 @@ version = "0.0.0"
 
 [[patch.unused]]
 name = "paperust-epd"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "paperust-doc"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "paperust-drivers"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "paperust-layout"
-version = "0.0.0"
-
-[[patch.unused]]
-name = "paperust-fonts"
 version = "0.0.0"
